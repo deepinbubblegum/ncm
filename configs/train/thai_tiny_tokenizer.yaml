@@ -1,0 +1,58 @@
+# Tiny Thai LM training config (from-scratch, minimal)
+# Stage 1: tokenizer (VQ-VAE)
+
+data:
+  dir: data/thai_wiki_tiny
+  train_bin: train.bin
+  val_bin: val.bin
+  dtype: uint16
+
+model:
+  in_vocab_size: 8192
+  context_length: 128
+  embed_dim: 256
+  n_layers: 4
+  compression_factor: 1
+  dropout: 0.1
+  use_qk_norm: true
+  pre_quant_groupnorm: 8
+  pre_quant_dropout: 0.0
+  enc_positional: false
+  dec_positional: true
+  dec_layers: 2
+  vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
+  vector_quantizer_config:
+    clss: multiscale_residual_vector_quantizer
+    decay: 0.99
+    epsilon: 1.0e-05
+    commitment_cost: 0.25
+    learned_l1_sampling: true
+    learned_l1_cascade: true
+    learned_l1_cascade_base: 4
+    learned_all_sampling: false
+    quant_resi:
+      enabled: true
+      ratio: 0.5
+      share_mode: 0
+      learnable_ratio: false
+    levels:
+      use_manual_levels: true
+      manual_levels: [4, 8, 16, 32, 48, 64, 96, 128]
+
+train:
+  out_dir: outputs/train/thai_tiny/tokenizer
+  seed: 1337
+  batch_size: 8
+  grad_accum: 4
+  max_steps: 2000
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  warmup_steps: 100
+  weight_decay: 0.05
+  grad_clip: 1.0
+  amp: true
+  amp_dtype: bf16
+  log_every: 20
+  eval_every: 200
+  save_every: 500
+  eval_batches: 20

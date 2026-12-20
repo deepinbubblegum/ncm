@@ -11,11 +11,18 @@ class BPETokenizer(Tokenizer):
         self.merges = {merge: idx for idx, merge in enumerate(merges)}
         self.vocab_size = len(vocab)
         
-        self.special_tokens = special_tokens
-        self.special_token_ids = {token: idx for idx, token in enumerate(special_tokens.values())} if special_tokens else {}
-        self.special_tokens_reverse_ids = {v: k for k, v in self.special_token_ids.items()} if special_tokens else {}
-        self.eos_token_id = self.special_token_ids.get('<|endoftext|>', None)
-        self.pad_token_id = self.special_token_ids.get('<|pad|>', None)
+        self.special_tokens = dict(special_tokens) if special_tokens else {}
+        # Resolve special token ids from vocab when possible; fall back to legacy enumeration.
+        self.special_token_ids = {}
+        for token in self.special_tokens.values():
+            b = token.encode('utf-8')
+            if b in self.reverse_vocab:
+                self.special_token_ids[token] = self.reverse_vocab[b]
+        if not self.special_token_ids and self.special_tokens:
+            self.special_token_ids = {token: idx for idx, token in enumerate(self.special_tokens.values())}
+        self.special_tokens_reverse_ids = {v: k for k, v in self.special_token_ids.items()}
+        self.eos_token_id = self.special_token_ids.get('<|endoftext|>')
+        self.pad_token_id = self.special_token_ids.get('<|pad|>')
         
     @classmethod
     def from_config(cls, config):

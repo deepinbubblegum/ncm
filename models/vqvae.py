@@ -47,8 +47,10 @@ class VQVAE(nn.Module):
             use_pos_emb=enc_positional,
         )
         
-        vq = hydra.utils.get_class(vector_quantizers[vector_quantizer_config.clss])
-        self.vq = vq.from_config({ **{'vqvae_vocab_size': vqvae_vocab_size, 'embed_dim': embed_dim}, **dict(vector_quantizer_config)})
+        vq_cfg = dict(vector_quantizer_config)
+        vq_class = vq_cfg.get("clss") if isinstance(vq_cfg, dict) else getattr(vector_quantizer_config, "clss")
+        vq = hydra.utils.get_class(vector_quantizers[vq_class])
+        self.vq = vq.from_config({**{"vqvae_vocab_size": vqvae_vocab_size, "embed_dim": embed_dim}, **vq_cfg})
                 
         self.decoder = Decoder(
             in_vocab_size, embed_dim, n_layers, compression_factor=compression_factor,

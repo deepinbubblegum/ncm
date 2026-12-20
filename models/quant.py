@@ -294,10 +294,16 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
                                  torch.zeros(len(vqvae_vocab_size), dtype=torch.bool),
                                  persistent=False)
 
-        if levels.use_manual_levels:
-            self.levels = levels.manual_levels
+        lv = dict(levels) if not isinstance(levels, dict) else levels
+        use_manual = lv.get("use_manual_levels") if isinstance(lv, dict) else getattr(levels, "use_manual_levels", False)
+        if use_manual:
+            self.levels = list(lv.get("manual_levels") if isinstance(lv, dict) else levels.manual_levels)
         else:
-            self.levels = level_schedulers[levels.scheduler](levels.start, levels.end, levels.num_levels)
+            if isinstance(lv, dict):
+                scheduler = lv["scheduler"]; start = lv["start"]; end = lv["end"]; num_levels = lv["num_levels"]
+            else:
+                scheduler, start, end, num_levels = levels.scheduler, levels.start, levels.end, levels.num_levels
+            self.levels = level_schedulers[scheduler](start, end, num_levels)
 
         assert len(vqvae_vocab_size) == len(self.levels), \
             f"vqvae_vocab_size length {len(vqvae_vocab_size)} must match number of levels {len(self.levels)}"

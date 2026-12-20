@@ -1,0 +1,81 @@
+data:
+  dir: data/thai_smoke
+  train_bin: train.bin
+  val_bin: val.bin
+  dtype: uint16
+
+tokenizer:
+  checkpoint_path: outputs/smoke/thai/tokenizer/tokenizer.pt
+
+vqvae:
+  in_vocab_size: 1024
+  context_length: 128
+  embed_dim: 128
+  n_layers: 2
+  compression_factor: 1
+  dropout: 0.0
+  use_qk_norm: true
+  pre_quant_groupnorm: 8
+  pre_quant_dropout: 0.0
+  enc_positional: false
+  dec_positional: true
+  dec_layers: 1
+  vqvae_vocab_size: [256, 256, 256, 256, 256, 256, 256, 256]
+  vector_quantizer_config:
+    clss: multiscale_residual_vector_quantizer
+    decay: 0.99
+    epsilon: 1.0e-05
+    commitment_cost: 0.25
+    learned_l1_sampling: true
+    learned_l1_cascade: true
+    learned_l1_cascade_base: 4
+    learned_all_sampling: false
+    quant_resi:
+      enabled: true
+      ratio: 0.5
+      share_mode: 0
+      learnable_ratio: false
+    levels:
+      use_manual_levels: true
+      manual_levels: [4, 8, 16, 32, 48, 64, 96, 128]
+
+model:
+  n_layer: 2
+  n_head: 4
+  bias: true
+  dropout: 0.0
+  n_embd: 128
+  context_length: 129
+  prefix_len: 1
+  raw_token_prefix: true
+  prefix_pad_token_id: 1
+  vocab_size: [256, 256, 256, 256, 256, 256, 256]
+  predict_level0: false
+  query_level0: false
+  attn_pattern: block_diagonal
+  use_positional_encoding: true
+  use_level_encoding: true
+  use_rope: true
+  rope_base: 100000
+  use_qk_norm: true
+  use_flex_attention: false
+  tie_heads_to_codebook: true
+  tie_heads_learn_scale: true
+
+train:
+  out_dir: outputs/smoke/thai/generator
+  seed: 1337
+  batch_size: 2
+  grad_accum: 1
+  max_steps: 2
+  lr: 3.0e-4
+  min_lr: 3.0e-5
+  warmup_steps: 1
+  weight_decay: 0.0
+  grad_clip: 1.0
+  amp: false
+  amp_dtype: bf16
+  log_every: 1
+  eval_every: 2
+  save_every: 2
+  eval_batches: 1

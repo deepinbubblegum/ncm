@@ -1,0 +1,14 @@
+# Minimal generation config for a locally trained Thai tiny model.
+# Use after training tokenizer + generator and placing/copying artifacts as expected.
+
+model_config: ../../configs/train/thai_tiny_model.yaml
+checkpoint_dir: outputs/train/thai_tiny
+split: test
+
+samples: 3
+batch_size: 1
+seed: 1
+
+generation:
+  cut_at_eos: true
+

@@ -97,8 +97,14 @@ def generate_samples(runtime, config, inputs):
             prefixes.append(prefix)
             records.append(record)
         initial = None
-        if inputs is None and probabilities is not None:
-            initial = torch.multinomial(probabilities, size * initial_length, replacement=True).view(size, initial_length).to(runtime.device)
+        if inputs is None:
+            if probabilities is not None:
+                initial = torch.multinomial(probabilities, size * initial_length, replacement=True).view(size, initial_length).to(runtime.device)
+            elif not runtime.model.predict_level0 and not runtime.model.query_level0:
+                # From-scratch smoke/checkpoints may not include a saved level0 unigram.
+                # Fall back to uniform level-0 codes so unconditional generation still works.
+                level0_vocab = int(runtime.model.vqvae_local[0].vq.vqvae_vocab_sizes[0])
+                initial = torch.randint(level0_vocab, (size, initial_length), device=runtime.device)
         prefix = torch.tensor(prefixes, dtype=torch.long, device=runtime.device)
         generated = runtime.generate_tokens(prefix, initial)
         if runtime.trajectory:

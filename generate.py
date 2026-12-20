@@ -56,12 +56,18 @@ def main():
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
     width = max(40, min(100, shutil.get_terminal_size((96, 24)).columns))
-    with (args.out.open('x') if args.out else nullcontext()) as output:
+    with (args.out.open('x', encoding='utf-8') if args.out else nullcontext()) as output:
         for number, sample in enumerate(generate_samples(runtime, config, inputs), 1):
-            print(format_sample(sample, number, width), end='\n\n', flush=True)
             if output:
                 output.write(json.dumps(sample, ensure_ascii=False) + '\n')
                 output.flush()
+            text = format_sample(sample, number, width)
+            try:
+                print(text, end='\n\n', flush=True)
+            except UnicodeEncodeError:
+                enc = sys.stdout.encoding or 'utf-8'
+                sys.stdout.buffer.write((text + '\n\n').encode(enc, errors='replace'))
+                sys.stdout.flush()
 
 
 if __name__ == '__main__':

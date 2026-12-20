@@ -1,0 +1,12 @@
+# Generation config for multilingual Thai+EN+Code prototype
+
+model_config: ../../configs/train/thai_en_code_tiny_model.yaml
+checkpoint_dir: outputs/train/thai_en_code_tiny_model
+split: test
+
+samples: 3
+batch_size: 1
+seed: 1
+
+generation:
+  cut_at_eos: true

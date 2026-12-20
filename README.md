@@ -85,6 +85,30 @@ Conditional examples show the prompt, generated answer and reference; Sudoku is 
 
 Inference uses BF16 by default on CUDA; add `--precision fp32` to use FP32. When no CUDA GPU is available, `generate.py` and `evaluate.py` fall back to Apple Silicon (MPS) or CPU in FP32 (`NCM_DEVICE` overrides device selection).
 
+
+## Training from scratch (minimal)
+
+This repo now includes a minimal from-scratch training path (Thai LM prototype):
+
+1. Prepare data (text file or Hugging Face dataset) and train a BPE tokenizer:
+```bash
+python scripts/prepare_text_data.py --out-dir data/thai_wiki_tiny --hf-dataset wikimedia/wikipedia --hf-config 20231101.th --hf-split train --hf-streaming --text-field text --max-docs 20000 --vocab-size 8192
+```
+2. Train tokenizer (VQ-VAE):
+```bash
+python scripts/train_tokenizer.py --config configs/train/thai_tiny_tokenizer.yaml
+```
+3. Train generator on frozen tokenizer:
+```bash
+python scripts/train_generator.py --config configs/train/thai_tiny_generator.yaml
+```
+4. Assemble a checkpoint directory and generate:
+```bash
+python scripts/assemble_trained_model.py --model-config configs/train/thai_tiny_model.yaml --data-dir data/thai_wiki_tiny --tokenizer-ckpt outputs/train/thai_tiny/tokenizer/tokenizer.pt --generator-ckpt outputs/train/thai_tiny/generator/generator.pt --out-dir outputs/train/thai_tiny
+python generate.py --config configs/generation/thai_tiny.yaml --checkpoint-dir outputs/train/thai_tiny
+```
+
+Notes: this is a small prototype path (single-machine, simple data packing). Validate shapes/configs before long runs.
 ## Evaluation
 
 Download all released checkpoints and evaluation inputs:

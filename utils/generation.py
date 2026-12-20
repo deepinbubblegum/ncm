@@ -81,7 +81,13 @@ class Generator:
 
         settings = config.generation
         self.allowance = tensor(settings.frequency_allowance) if settings.get('frequency_allowance') else None
-        self.initial_probabilities = tensor(settings.level0_unigram).float() if settings.get('level0_unigram') else None
+        level0_spec = settings.get('level0_unigram')
+        if not level0_spec:
+            # Convenience fallback for locally assembled models.
+            default_unigram = self.checkpoint_dir / 'level0_unigram.pt'
+            if default_unigram.exists():
+                level0_spec = 'level0_unigram.pt:level0_unigram'
+        self.initial_probabilities = tensor(level0_spec).float() if level0_spec else None
         self.eos = self.tokenizer.pre_tokenizer.eos_token_id
         self.pad = self.tokenizer.pre_tokenizer.pad_token_id
         # Existing evaluation configs retain their FLM compatibility default.
@@ -102,18 +108,27 @@ class Generator:
         self.decoder = codec.decoder
         if options.resize_matmul:
             enable_resize_matmuls(codec.vq)
+        compiled = False
         if options.compile and is_cuda:
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
-            torch._dynamo.config.accumulated_cache_size_limit = max(
-                torch._dynamo.config.accumulated_cache_size_limit, 512)
-            self.model.transformer.blocks = torch.nn.ModuleList([
-                torch.compile(block, fullgraph=True, dynamic=True)
-                for block in self.model.transformer.blocks
-            ])
-            self.decoder = torch.compile(self.decoder, fullgraph=True, dynamic=False)
-            picker = torch.compile(picker, fullgraph=True, dynamic=False)
+            try:
+                torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
+                torch._dynamo.config.accumulated_cache_size_limit = max(
+                    torch._dynamo.config.accumulated_cache_size_limit, 512)
+                self.model.transformer.blocks = torch.nn.ModuleList([
+                    torch.compile(block, fullgraph=True, dynamic=True)
+                    for block in self.model.transformer.blocks
+                ])
+                self.decoder = torch.compile(self.decoder, fullgraph=True, dynamic=False)
+                picker = torch.compile(picker, fullgraph=True, dynamic=False)
+                compiled = True
+            except Exception as e:
+                print(f"warning: torch.compile disabled due to: {e}")
+                options.compile = False
         self.pick_tokens = fuse_token_picker(picker, frequency, deficit, adjacency, self.allowance)
-        self.generate_tokens = CUDAGraphRunner(self._generate) if (options.cuda_graphs and is_cuda) else self._generate
+        use_graphs = bool(getattr(options, "cuda_graphs", False)) and is_cuda and compiled
+        if bool(getattr(options, "cuda_graphs", False)) and is_cuda and not compiled:
+            print("warning: disabling CUDA graphs because compile is disabled/unavailable")
+        self.generate_tokens = CUDAGraphRunner(self._generate) if use_graphs else self._generate
 
     def autocast(self):
         return torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self._use_bf16)
