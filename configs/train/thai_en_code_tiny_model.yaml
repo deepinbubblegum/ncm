@@ -54,10 +54,10 @@ tokenizer:
   vqvae:
     in_vocab_size: 32768
     context_length: 256
-    embed_dim: 256
-    n_layers: 4
+    embed_dim: 384
+    n_layers: 6
     compression_factor: 1
-    dropout: 0.2
+    dropout: 0.1
     use_qk_norm: true
     pre_quant_groupnorm: 8
     pre_quant_dropout: 0.0
@@ -68,10 +68,10 @@ tokenizer:
     checkpoint_path: tokenizer.pt
     vector_quantizer_config:
       clss: multiscale_residual_vector_quantizer
-      decay: 0.99
+      decay: 0.95
       epsilon: 1.0e-05
       commitment_cost: 0.25
-      restart_threshold: 0.1
+      restart_threshold: 0.0
       learned_l1_sampling: true
       learned_l1_cascade: true
       learned_l1_cascade_base: 4
@@ -85,7 +85,9 @@ tokenizer:
         learnable_ratio: false
       aux:
         fine_drop:
-          prob: 0.5
+          prob_start: 0.0
+          prob: 0.35
+          anneal_steps: 5000
           min_keep: 1
       levels:
         use_manual_levels: true

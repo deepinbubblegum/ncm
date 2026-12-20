@@ -1,5 +1,9 @@
-# Improved Thai + English + Code NCM Tokenizer (Stage 1 VQ-VAE)
-# Sized for RTX 3060 12GB VRAM; includes proven NCM recipes (fine_drop, dead-code restart, cascade norm).
+# Stage 1 v2 Thai + English + Code NCM Tokenizer (VQ-VAE)
+# Tuned for 32k thai_code_v2 vocab on RTX 3060 12GB:
+# - embed_dim=384, n_layers=6 (matches official HazyResearch NCM configs)
+# - decay=0.95, restart_threshold=0.0 (faster EMA convergence, no wiping slow coarse codes)
+# - annealed fine_drop (0.0 -> 0.35 over 2500 optimizer steps / 5000 microbatches)
+#   so Thai/EN/Code fine reconstruction locks in sharply before coarse-level regularization kicks in.
 
 data:
   dir: data/thai_en_code_mix_32k
@@ -10,10 +14,10 @@ data:
 model:
   in_vocab_size: 32768
   context_length: 256
-  embed_dim: 256
-  n_layers: 4
+  embed_dim: 384
+  n_layers: 6
   compression_factor: 1
-  dropout: 0.2
+  dropout: 0.1
   use_qk_norm: true
   pre_quant_groupnorm: 8
   pre_quant_dropout: 0.0
@@ -23,10 +27,10 @@ model:
   vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
   vector_quantizer_config:
     clss: multiscale_residual_vector_quantizer
-    decay: 0.99
+    decay: 0.95
     epsilon: 1.0e-05
     commitment_cost: 0.25
-    restart_threshold: 0.1
+    restart_threshold: 0.0
     learned_l1_sampling: true
     learned_l1_cascade: true
     learned_l1_cascade_base: 4
@@ -40,26 +44,28 @@ model:
       learnable_ratio: false
     aux:
       fine_drop:
-        prob: 0.5
+        prob_start: 0.0
+        prob: 0.35
+        anneal_steps: 5000
         min_keep: 1
     levels:
       use_manual_levels: true
       manual_levels: [2, 4, 8, 16, 32, 48, 64, 96, 128, 256]
 
 train:
-  out_dir: outputs/train/thai_en_code_tiny/tokenizer
+  out_dir: outputs/train/thai_en_code_v2/tokenizer
   seed: 1337
   batch_size: 32
   grad_accum: 2
-  max_steps: 4000
-  lr: 3.0e-4
-  min_lr: 3.0e-5
-  warmup_steps: 200
+  max_steps: 6000
+  lr: 4.0e-4
+  min_lr: 4.0e-5
+  warmup_steps: 250
   weight_decay: 0.05
   grad_clip: 1.0
   amp: true
   amp_dtype: bf16
   log_every: 20
-  eval_every: 200
-  save_every: 500
+  eval_every: 250
+  save_every: 1000
   eval_batches: 10

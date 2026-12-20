@@ -1,0 +1,13 @@
+# Generation config for conditional Thai-Thinking + English + Code NCM
+
+model_config: ../../configs/train/thai_think_cond_model.yaml
+checkpoint_dir: outputs/train/thai_think_cond_model
+data_dir: data/thai_think_sft
+split: test
+
+samples: 5
+batch_size: 1
+seed: 1
+
+generation:
+  cut_at_eos: true
