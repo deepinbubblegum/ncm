@@ -18,6 +18,12 @@ from scripts.eval_thai_code import evaluate_pass1, evaluate_samples
 from scripts.prepare_sft_data import _extract_fields
 from scripts.prepare_text_data import THINK_SPECIAL_TOKENS, train_with_hf_tokenizers
 from scripts.train_generator import build_target_layout, compute_loss
+from scripts.train_grpo_ncm import (
+    compute_sequence_code_logprobs,
+    compute_verifiable_reward,
+    group_relative_advantages,
+)
+from scripts.train_tokenizer import build_code_syntax_weights
 from tokenization.bpe_tokenizer import BPETokenizer, THAI_CODE_PRETOKENIZE_PATTERN
 from utils.train_utils import init_generator_from_checkpoint, prune_step_checkpoints, save_checkpoint, validate_generator_config
 
@@ -253,6 +259,57 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertIn("เขียนฟังก์ชันบวกเลข", prompt)
         self.assertIn("รับ a และ b", think)
         self.assertIn("def add(a, b):", answer)
+
+    def test_entropy_gated_soft_decisions_extremes_and_generate(self):
+        _, gen, _ = _make_tiny_vqvae_and_gen(query_level0=True, predict_level0=False, prefix_len=4)
+        gen.eval()
+        logits = torch.randn(2, 4, 16)
+        hard_idx = logits.argmax(dim=-1)
+        emb_w = gen.vqvae_local[0].vq.embeddings[0].weight.float()
+        soft_emb = gen._soft_code_embedding(logits, 0, 1.0, hard_idx=hard_idx, entropy_threshold=0.0)
+        hard_emb = gen._soft_code_embedding(logits, 0, 1.0, hard_idx=hard_idx, entropy_threshold=1.0)
+        torch.testing.assert_close(hard_emb, torch.nn.functional.embedding(hard_idx, emb_w))
+        self.assertFalse(torch.allclose(soft_emb, hard_emb))
+        prefix = torch.randint(2, 64, (2, 4))
+        out_idx, lat = gen.generate(
+            None, prefix, temperature=0.8, top_k=8, top_p=0.95,
+            soft_decisions=True, soft_temperature=1.0, soft_entropy_threshold=0.5,
+            return_latent=True,
+        )
+        self.assertEqual(out_idx.shape, (2, 14))  # 2 + 4 + 8
+        self.assertEqual(lat.shape, (2, 8, 16))
+
+    def test_grpo_reward_advantages_and_logprobs_backward(self):
+        tests = "assert add(2, 3) == 5"
+        r_good, _ = compute_verifiable_reward(
+            "<|think|>รับเลขสองตัวแล้วบวกกัน<|/think|><|answer|>```python\ndef add(a, b):\n    return a + b\n```<|/answer|>",
+            tests,
+        )
+        r_code_only, _ = compute_verifiable_reward("```python\ndef add(a, b):\n    return a + b\n```", tests)
+        r_bad, _ = compute_verifiable_reward("```python\ndef add(:\n```", tests)
+        self.assertGreater(r_good, r_code_only)
+        self.assertGreater(r_code_only, r_bad)
+        adv = group_relative_advantages(torch.tensor([r_good, r_code_only, r_bad]))
+        torch.testing.assert_close(adv.mean(), torch.tensor(0.0), atol=1e-5, rtol=0.0)
+
+        vqvae, gen, cfg = _make_tiny_vqvae_and_gen(query_level0=True, predict_level0=False, prefix_len=4)
+        layout = build_target_layout(gen, cfg)
+        prefix = torch.randint(2, 64, (3, 4))
+        pad_mask = torch.zeros(3, 4, dtype=torch.bool)
+        code_idx = torch.randint(0, 16, (3, 14))
+        lp = compute_sequence_code_logprobs(gen, vqvae, prefix, pad_mask, code_idx, cfg, layout)
+        loss = -(adv * lp).mean()
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+
+    def test_build_code_syntax_weights(self):
+        import pickle
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            vocab = {0: b"<|endoftext|>", 1: b"def", 2: b"(", 3: b"    ", 4: b"\n", 5: b"hello"}
+            (d / "bpe_vocab_6.pickle").write_bytes(pickle.dumps(vocab))
+            w = build_code_syntax_weights(d, 6, 2.0, torch.device("cpu"))
+            self.assertEqual(w.tolist(), [1.0, 1.0, 2.0, 2.0, 2.0, 1.0])
 
 
 if __name__ == "__main__":

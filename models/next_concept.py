@@ -507,12 +507,26 @@ class NextConceptTransformer(Transformer):
             return torch.cat([pred, pred], dim=0)
         return pred
 
-    def _soft_code_embedding(self, logits, level_idx, soft_temperature):
-        """Compute guided codebook expectations in FP32, before hard sampling filters."""
+    def _soft_code_embedding(self, logits, level_idx, soft_temperature,
+                             hard_idx=None, entropy_threshold=0.0):
+        """Compute guided codebook expectations in FP32, before hard sampling filters.
+
+        When entropy_threshold > 0 and hard_idx is provided, confident positions whose
+        normalized entropy H/log(V) < entropy_threshold commit to the hard codebook vector
+        while uncertain positions keep the soft expectation (hybrid entropy-gated decoding).
+        """
         logits = self._guided_logits(logits)
+        emb_weight = self.vqvae_local[0].vq.embeddings[level_idx].weight.float()
         with torch.autocast(device_type=logits.device.type, enabled=False):
-            probabilities = (logits.float() / soft_temperature).softmax(dim=-1)
-            embedding = probabilities @ self.vqvae_local[0].vq.embeddings[level_idx].weight.float()
+            probs = (logits.float() / soft_temperature).softmax(dim=-1)
+            embedding = probs @ emb_weight
+            if entropy_threshold > 0.0 and hard_idx is not None:
+                v_size = max(probs.shape[-1], 2)
+                norm_h = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1) / math.log(v_size)
+                # Use un-doubled slice when CFG is active.
+                h_idx = hard_idx[:embedding.shape[0]]
+                hard_emb = F.embedding(h_idx, emb_weight)
+                embedding = torch.where((norm_h < entropy_threshold).unsqueeze(-1), hard_emb, embedding)
         if getattr(self, "_cfg", None) is not None and self._cfg["scale"] > 0.0:
             embedding = torch.cat([embedding, embedding], dim=0)
         return embedding
@@ -558,8 +572,8 @@ class NextConceptTransformer(Transformer):
     @torch.no_grad()
     def generate(self, idx, prefix_tokens, temperature=1.0, top_k=50, top_p=0.9,
                  use_kv_cache=True, cfg_scale=0.0, cfg_null_eos=50256,
-                 soft_decisions=False, soft_temperature=1.0, return_latent=False,
-                 return_trajectory=False):
+                 soft_decisions=False, soft_temperature=1.0, soft_entropy_threshold=0.0,
+                 return_latent=False, return_trajectory=False):
         """Generate with request-local prefix caching; soft decisions require return_latent=True.
         Returned latents are [B, L, D], or [B, K, L, D] with return_trajectory=True."""
         if soft_decisions and not return_latent:
@@ -568,6 +582,8 @@ class NextConceptTransformer(Transformer):
             raise ValueError("return_trajectory requires return_latent=True")
         if soft_decisions and (not math.isfinite(soft_temperature) or soft_temperature <= 0):
             raise ValueError("soft_temperature must be finite and greater than zero")
+        if soft_entropy_threshold < 0.0 or soft_entropy_threshold > 1.0:
+            raise ValueError("soft_entropy_threshold must be in [0, 1]")
 
         dev = prefix_tokens.device
 
@@ -670,7 +686,9 @@ class NextConceptTransformer(Transformer):
                         logits[:, t:t + 1, :],
                         temperature, top_k, top_p))
                     if soft_decisions:
-                        soft_codes.append(self._soft_code_embedding(logits[:, t:t + 1, :], 0, soft_temperature))
+                        soft_codes.append(self._soft_code_embedding(
+                            logits[:, t:t + 1, :], 0, soft_temperature,
+                            hard_idx=codes[-1], entropy_threshold=soft_entropy_threshold))
                     if t + 1 < l0:
                         known = torch.cat(codes, dim=1)
                         known_embedding = torch.cat(soft_codes, dim=1) if soft_decisions else _E0(known)
@@ -694,7 +712,9 @@ class NextConceptTransformer(Transformer):
                 logits = self.lm_heads[0](h[:, P:, :])
                 idx = self._sample_level(logits, temperature, top_k, top_p)
                 if soft_decisions:
-                    soft_embedding = self._soft_code_embedding(logits, 0, soft_temperature)
+                    soft_embedding = self._soft_code_embedding(
+                        logits, 0, soft_temperature,
+                        hard_idx=idx, entropy_threshold=soft_entropy_threshold)
 
         if idx is None:
             assert self.predict_level0, "generate(idx=None) requires model.predict_level0 or query_level0"
@@ -713,7 +733,9 @@ class NextConceptTransformer(Transformer):
             if self._cfg is not None: self._cfg["level"] = 0
             idx = self._sample_level(l0_logits, temperature, top_k, top_p)
             if soft_decisions:
-                soft_embedding = self._soft_code_embedding(l0_logits, 0, soft_temperature)
+                soft_embedding = self._soft_code_embedding(
+                    l0_logits, 0, soft_temperature,
+                    hard_idx=idx, entropy_threshold=soft_entropy_threshold)
 
         generated_idx = [idx]
         idx_next = idx
@@ -758,7 +780,9 @@ class NextConceptTransformer(Transformer):
                 logits = self._decode_level_logits(x, prefix_emb, level_idx, _pbias, hidx=_hi)
                 idx_next = self._sample_level(logits, temperature, top_k, top_p)
             if soft_decisions:
-                soft_embedding = self._soft_code_embedding(logits, level_idx + 1, soft_temperature)
+                soft_embedding = self._soft_code_embedding(
+                    logits, level_idx + 1, soft_temperature,
+                    hard_idx=idx_next, entropy_threshold=soft_entropy_threshold)
 
             generated_idx.append(idx_next)
             level_acum += self.levels[level_idx+1]

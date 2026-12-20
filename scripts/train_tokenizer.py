@@ -34,8 +34,37 @@ from utils.train_utils import (
 )
 
 
+_CODE_SYNTAX_CHARS = set("{}()[]:;.,=+-*/<>\"'\n\t ")
+
+
+def build_code_syntax_weights(data_dir: Path, vocab_size: int, weight: float, device):
+    """Build per-token CE weight tensor boosting code punctuation/newline/indent tokens."""
+    if weight <= 1.0:
+        return None
+    import pickle
+    vocab_path = data_dir / f"bpe_vocab_{vocab_size}.pickle"
+    if not vocab_path.is_file():
+        print(f"warning: {vocab_path} not found; disabling code_syntax_loss_weight")
+        return None
+    vocab = pickle.loads(vocab_path.read_bytes())
+    w = torch.ones(int(vocab_size), dtype=torch.float32, device=device)
+    boosted = 0
+    for tid, raw in vocab.items():
+        if not (0 <= int(tid) < int(vocab_size)):
+            continue
+        try:
+            s = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if s and all(ch in _CODE_SYNTAX_CHARS for ch in s):
+            w[int(tid)] = float(weight)
+            boosted += 1
+    print(f"code_syntax_loss_weight={weight}: boosted {boosted}/{vocab_size} syntax/indent tokens")
+    return w
+
+
 @torch.no_grad()
-def estimate_loss(model, data, cfg, device):
+def estimate_loss(model, data, cfg, device, ce_weight=None):
     model.eval()
     ce_losses = []
     vq_losses = []
@@ -45,7 +74,7 @@ def estimate_loss(model, data, cfg, device):
         x = sample_batch(data, int(cfg.train.batch_size), int(cfg.model.context_length), device)
         with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
             logits, vq_loss, per_lvl_util, _, _ = model(x)
-            ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1))
+            ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1), weight=ce_weight)
             loss = ce + vq_loss
         ce_losses.append(float(ce.item()))
         vq_losses.append(float(vq_loss.item()))
@@ -89,6 +118,8 @@ def main():
         print(f"preloaded train_data ({len(train_data):,} tok) on {train_data.device}, val_data on {val_data.device}")
 
     model = VQVAE(**OmegaConf.to_container(cfg.model, resolve=True)).to(device)
+    syntax_w = float(cfg.train.get("code_syntax_loss_weight", 1.0) or 1.0)
+    ce_weight = build_code_syntax_weights(data_dir, int(cfg.model.in_vocab_size), syntax_w, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.train.lr), betas=(0.9, 0.95), weight_decay=float(cfg.train.weight_decay))
     use_scaler = device.type == "cuda" and bool(cfg.train.amp) and str(cfg.train.amp_dtype) == "fp16"
     scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
@@ -124,7 +155,7 @@ def main():
             x = sample_batch(train_data, int(cfg.train.batch_size), int(cfg.model.context_length), device)
             with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
                 logits, vq_loss, per_level_util, global_util, _ = model(x)
-                ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1))
+                ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1), weight=ce_weight)
                 loss = (ce + vq_loss) / grad_accum
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -170,7 +201,7 @@ def main():
             running_vq = 0.0
 
         if (step + 1) % eval_every == 0 or step + 1 == total_steps:
-            val_metrics = estimate_loss(model, val_data, cfg, device)
+            val_metrics = estimate_loss(model, val_data, cfg, device, ce_weight=ce_weight)
             val_loss = val_metrics["val_loss"]
             lvl_str = ",".join(f"{u:.2f}" for u in val_metrics["per_level_util"])
             print(

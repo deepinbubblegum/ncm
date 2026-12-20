@@ -99,6 +99,7 @@ class Generator:
             cfg_scale=float(settings.get('cfg_scale', 0.0)), cfg_null_eos=self.eos,
             soft_decisions=bool(settings.get('soft_decisions', False)),
             soft_temperature=positive_temperature(settings.get('soft_temperature', 1.0)),
+            soft_entropy_threshold=float(settings.get('soft_entropy_threshold', 0.0)),
             use_kv_cache=options.kv_cache, return_latent=True, return_trajectory=trajectory,
         )
         frequency = float(settings.get('frequency_penalty', 0.0))
