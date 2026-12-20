@@ -1,0 +1,4 @@
+{"name":"thai_wiki","kind":"hf","dataset":"wikimedia/wikipedia","config":"20231101.th","split":"train","text_field":"text","weight":0.4,"max_docs":200000,"streaming":true}
+{"name":"en_wiki","kind":"hf","dataset":"wikimedia/wikipedia","config":"20231101.en","split":"train","text_field":"text","weight":0.3,"max_docs":200000,"streaming":true}
+{"name":"code_python","kind":"hf","dataset":"bigcode/the-stack-smol","data_dir":"data/python","split":"train","text_field":"content","weight":0.2,"max_docs":200000,"streaming":true,"keep_whitespace":true}
+{"name":"code_js","kind":"hf","dataset":"bigcode/the-stack-smol","data_dir":"data/javascript","split":"train","text_field":"content","weight":0.1,"max_docs":100000,"streaming":true,"keep_whitespace":true}

@@ -200,7 +200,7 @@ wandb/
 outputs/
 
 # data files
-data/*/data_files/
+/data/*/data_files/
 
 #experiment files
 /experiments/
@@ -221,4 +221,4 @@ benchmark/profile_output/
 /mdlm/
 artifacts/
 /eval/
-data/
+/data/
