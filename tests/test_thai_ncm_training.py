@@ -14,11 +14,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models.next_concept import NextConceptTransformer
 from models.vqvae import VQVAE
-from scripts.eval_thai_code import evaluate_samples
+from scripts.eval_thai_code import evaluate_pass1, evaluate_samples
 from scripts.prepare_text_data import THINK_SPECIAL_TOKENS, train_with_hf_tokenizers
 from scripts.train_generator import build_target_layout, compute_loss
 from tokenization.bpe_tokenizer import BPETokenizer, THAI_CODE_PRETOKENIZE_PATTERN
-from utils.train_utils import init_generator_from_checkpoint, save_checkpoint, validate_generator_config
+from utils.train_utils import init_generator_from_checkpoint, prune_step_checkpoints, save_checkpoint, validate_generator_config
 
 
 def _make_tiny_vqvae_and_gen(query_level0=False, predict_level0=False, l0_ar=False, prefix_len=1):
@@ -212,6 +212,33 @@ class TestThaiNCMTraining(unittest.TestCase):
         # ema_w / ema_cs must match the restarted embedding magnitude (2.0), not 2.0 / 0.1 = 20.0.
         torch.testing.assert_close(ema_w / ema_cs.unsqueeze(1), emb.weight.data)
         torch.testing.assert_close(emb.weight.data, torch.full_like(emb.weight.data, 2.0))
+
+    def test_prune_step_checkpoints_keeps_latest_k_and_named_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for name in (
+                "generator.pt",
+                "generator_best.pt",
+                "generator_step_100.pt",
+                "generator_step_200.pt",
+                "generator_step_300.pt",
+                "generator_step_400.pt",
+            ):
+                (d / name).write_bytes(b"x")
+            removed = prune_step_checkpoints(d, "generator", keep_last_k=2)
+            self.assertEqual(len(removed), 2)
+            remaining = sorted(p.name for p in d.iterdir())
+            self.assertEqual(
+                remaining,
+                ["generator.pt", "generator_best.pt", "generator_step_300.pt", "generator_step_400.pt"],
+            )
+
+    def test_pass1_benchmark_references_all_pass(self):
+        bench = Path("eval_data/thai_code_pass1.jsonl")
+        res = evaluate_pass1(bench, use_reference=True, timeout_s=2.0)
+        self.assertEqual(res["total"], 20)
+        self.assertEqual(res["passed"], 20, msg=f"Failures: {res['failures']}")
+        self.assertEqual(res["pass_at_1"], 1.0)
 
 
 if __name__ == "__main__":

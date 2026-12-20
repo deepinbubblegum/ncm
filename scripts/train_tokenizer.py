@@ -27,6 +27,7 @@ from utils.train_utils import (
     resolve_path,
     sample_batch,
     save_checkpoint,
+    prune_step_checkpoints,
     set_lr,
     set_seed,
     validate_tokenizer_config,
@@ -188,6 +189,8 @@ def main():
             payload_extra = {"config": OmegaConf.to_container(cfg, resolve=True), "history": history, "best_val_loss": best_val}
             save_checkpoint(ckpt_path, model, optimizer=optimizer, step=step, extra=payload_extra, scaler=scaler)
             save_checkpoint(out_dir / "tokenizer.pt", model, optimizer=optimizer, step=step, extra=payload_extra, scaler=scaler)
+            keep_k = int(cfg.train.get("keep_last_k", 2))
+            prune_step_checkpoints(out_dir, "tokenizer", keep_last_k=keep_k)
             print(f"saved {ckpt_path}")
 
     try:

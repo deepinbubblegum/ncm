@@ -37,6 +37,7 @@ from utils.train_utils import (
     load_checkpoint,
     load_conditional_pairs,
     load_yaml,
+    prune_step_checkpoints,
     resolve_path,
     resolve_special_token_ids,
     sample_batch,
@@ -315,6 +316,8 @@ def main():
     ap.add_argument("--resume", default=None)
     ap.add_argument("--init-from", default=None,
                     help="initialize matching weights from a base generator checkpoint (e.g. Stage 2 -> Stage 3 conditional SFT)")
+    ap.add_argument("--compile", action="store_true",
+                    help="compile generator transformer blocks with torch.compile (recommended on A100/G4)")
     args = ap.parse_args()
     if args.resume and args.init_from:
         raise ValueError("Use either --resume or --init-from, not both")
@@ -350,6 +353,14 @@ def main():
             print(f"preloaded train_data ({len(train_data):,} tok) on {train_data.device}, val_data on {val_data.device}")
 
     model, vqvae = build_model(cfg, device, root)
+    if args.compile and device.type == "cuda":
+        try:
+            model.transformer.blocks = torch.nn.ModuleList(
+                [torch.compile(block) for block in model.transformer.blocks]
+            )
+            print("compiled transformer blocks with torch.compile")
+        except Exception as e:
+            print(f"warning: torch.compile disabled ({e})")
     layout = build_target_layout(model, cfg)
     optimizer = torch.optim.AdamW(
         (p for p in model.parameters() if p.requires_grad),
@@ -489,6 +500,8 @@ def main():
                 extra["ema"] = ema.state_dict()
             save_checkpoint(ckpt_path, model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
             save_checkpoint(out_dir / "generator.pt", model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
+            keep_k = int(cfg.train.get("keep_last_k", 2))
+            prune_step_checkpoints(out_dir, "generator", keep_last_k=keep_k)
             print(f"saved {ckpt_path}")
 
     # Bundle inference stats (level0_unigram / token_unigram) into final generator.pt (and EMA export if enabled).

@@ -278,6 +278,31 @@ def save_checkpoint(path: Path, model, optimizer=None, step=0, extra=None, scale
     torch.save(payload, path)
 
 
+def prune_step_checkpoints(out_dir: Path, prefix: str, keep_last_k: int = 2) -> list[Path]:
+    """Keep only the newest keep_last_k `<prefix>_step_<N>.pt` checkpoints to save Drive/disk space."""
+    if keep_last_k <= 0:
+        return []
+    import re
+    pat = re.compile(rf"^{re.escape(prefix)}_step_(\d+)\.pt$")
+    numbered = []
+    for p in Path(out_dir).iterdir():
+        if not p.is_file():
+            continue
+        m = pat.match(p.name)
+        if m:
+            numbered.append((int(m.group(1)), p))
+    numbered.sort(key=lambda item: item[0])
+    removed = []
+    if len(numbered) > keep_last_k:
+        for _, p in numbered[:-keep_last_k]:
+            try:
+                p.unlink()
+                removed.append(p)
+            except OSError:
+                pass
+    return removed
+
+
 def load_checkpoint(path: Path, model=None, optimizer=None, map_location="cpu", strict=True, scaler=None):
     ckpt = torch.load(path, map_location=map_location, weights_only=True)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
