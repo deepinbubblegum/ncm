@@ -1,0 +1,218 @@
+"""Verification tests for Thai+EN+Code tokenization and NCM generator target alignment."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from omegaconf import OmegaConf
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from models.next_concept import NextConceptTransformer
+from models.vqvae import VQVAE
+from scripts.eval_thai_code import evaluate_samples
+from scripts.prepare_text_data import THINK_SPECIAL_TOKENS, train_with_hf_tokenizers
+from scripts.train_generator import build_target_layout, compute_loss
+from tokenization.bpe_tokenizer import BPETokenizer, THAI_CODE_PRETOKENIZE_PATTERN
+from utils.train_utils import init_generator_from_checkpoint, save_checkpoint, validate_generator_config
+
+
+def _make_tiny_vqvae_and_gen(query_level0=False, predict_level0=False, l0_ar=False, prefix_len=1):
+    levels = [2, 4, 8]
+    vq_vocab = [16, 20, 24]
+    vqvae = VQVAE(
+        in_vocab_size=64,
+        context_length=8,
+        embed_dim=16,
+        vqvae_vocab_size=vq_vocab,
+        n_layers=2,
+        dec_layers=1,
+        compression_factor=1,
+        dropout=0.0,
+        vector_quantizer_config=OmegaConf.create({
+            "clss": "multiscale_residual_vector_quantizer",
+            "decay": 0.99,
+            "commitment_cost": 0.25,
+            "levels": {"use_manual_levels": True, "manual_levels": levels},
+        }),
+    )
+    gen_vocab = vq_vocab if query_level0 else vq_vocab[1:]
+    model_cfg = OmegaConf.create({
+        "n_layer": 2,
+        "n_head": 2,
+        "bias": True,
+        "dropout": 0.0,
+        "n_embd": 16,
+        "context_length": prefix_len + 8,
+        "prefix_len": prefix_len,
+        "raw_token_prefix": True,
+        "prefix_eos_token_id": 0,
+        "prefix_pad_token_id": 1,
+        "vocab_size": gen_vocab,
+        "predict_level0": predict_level0,
+        "query_level0": query_level0,
+        "l0_autoregressive": l0_ar,
+        "attn_pattern": "block_diagonal",
+        "use_positional_encoding": True,
+        "use_level_encoding": True,
+        "use_rope": True,
+        "rope_base": 10000,
+        "use_qk_norm": True,
+        "use_flex_attention": False,
+        "tie_heads_to_codebook": False,
+    })
+    gen = NextConceptTransformer(vqvae_local=vqvae, config=model_cfg)
+    cfg = OmegaConf.create({
+        "vqvae": {
+            "in_vocab_size": 64,
+            "context_length": 8,
+            "vqvae_vocab_size": vq_vocab,
+            "vector_quantizer_config": {"levels": {"use_manual_levels": True, "manual_levels": levels}},
+        },
+        "tokenizer": {"checkpoint_path": "dummy.pt"},
+        "model": model_cfg,
+        "train": {
+            "code_corruption_high": 0.1,
+            "code_corruption_skip_level0": True,
+            "label_smoothing": 0.0,
+        },
+    })
+    return vqvae, gen, cfg
+
+
+class TestThaiNCMTraining(unittest.TestCase):
+    def test_unconditional_target_alignment_excludes_level0(self):
+        vqvae, gen, cfg = _make_tiny_vqvae_and_gen(query_level0=False, predict_level0=False, prefix_len=1)
+        x = torch.randint(2, 64, (2, 8))
+        layout = build_target_layout(gen, cfg)
+        vocab_sizes, level_slices = layout
+        self.assertEqual([s[0] for s in level_slices], [1, 2])
+        self.assertEqual(len(vocab_sizes), 12)  # 4 + 8, NOT 2 + 4 + 8
+        loss, per_lvl = compute_loss(gen, x, cfg, layout=layout, return_per_level=True)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(list(per_lvl.keys()), ["L1", "L2"])
+
+    def test_query_level0_conditional_alignment(self):
+        _, gen, cfg = _make_tiny_vqvae_and_gen(query_level0=True, predict_level0=False, l0_ar=False, prefix_len=4)
+        prefix = torch.randint(2, 64, (2, 4))
+        pad_mask = torch.tensor([[False, False, True, True], [False, False, False, True]])
+        target = torch.randint(2, 64, (2, 8))
+        layout = build_target_layout(gen, cfg)
+        _, level_slices = layout
+        self.assertEqual([s[0] for s in level_slices], [0, 1, 2])
+        loss, per_lvl = compute_loss(
+            gen, target, cfg, prefix_tokens=prefix, prefix_pad_mask=pad_mask, layout=layout, return_per_level=True
+        )
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(list(per_lvl.keys()), ["L0", "L1", "L2"])
+
+    def test_query_level0_ar_and_predict_level0(self):
+        _, gen_ar, cfg_ar = _make_tiny_vqvae_and_gen(query_level0=True, predict_level0=False, l0_ar=True, prefix_len=4)
+        prefix = torch.randint(2, 64, (2, 4))
+        target = torch.randint(2, 64, (2, 8))
+        loss_ar = compute_loss(gen_ar, target, cfg_ar, prefix_tokens=prefix)
+        self.assertTrue(torch.isfinite(loss_ar))
+
+        _, gen_p0, cfg_p0 = _make_tiny_vqvae_and_gen(query_level0=False, predict_level0=True, prefix_len=4)
+        loss_p0, per_lvl = compute_loss(gen_p0, target, cfg_p0, prefix_tokens=prefix, return_per_level=True)
+        self.assertTrue(torch.isfinite(loss_p0))
+        self.assertEqual(list(per_lvl.keys()), ["L0", "L1", "L2"])
+
+    def test_invalid_both_level0_modes_rejected(self):
+        _, _, cfg = _make_tiny_vqvae_and_gen(query_level0=True, predict_level0=True, prefix_len=4)
+        with self.assertRaises(ValueError):
+            validate_generator_config(cfg)
+
+    def test_thai_code_hf_bpe_keeps_combining_marks_and_roundtrips(self):
+        corpus = [
+            "<|user|>ช่วยเขียนฟังก์ชัน Python ที่หาค่าเฉลี่ย<|assistant|>",
+            "<|think|>เราต้องรวมตัวเลขทั้งหมดแล้วหารด้วยจำนวนสมาชิก ระวังกรณีลิสต์ว่าง<|/think|>",
+            "<|answer|>def mean(xs):\n    return sum(xs) / len(xs) if xs else 0.0<|/answer|>",
+        ] * 10
+        special = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>", **THINK_SPECIAL_TOKENS}
+        vocab, merges, hf_tok = train_with_hf_tokenizers(
+            iter(corpus),
+            vocab_size=512,
+            special_tokens=list(special.values()),
+            max_docs=30,
+            pretokenize_pattern=THAI_CODE_PRETOKENIZE_PATTERN,
+        )
+        tok = BPETokenizer(vocab, merges, special_tokens=special, pretokenize_pattern=THAI_CODE_PRETOKENIZE_PATTERN)
+        sample = "<|think|>ไม่รู้เรื่องเลยครับ 12345\ndef f(x):\n    return x + 1<|/think|>"
+        ids = tok.encode(sample)
+        hf_ids = hf_tok.encode(sample).ids
+        self.assertEqual(ids, hf_ids)
+        self.assertEqual(tok.decode(ids, skip_special_tokens=False), sample)
+        self.assertIn(tok.special_token_ids["<|think|>"], ids)
+        self.assertIn(tok.special_token_ids["<|/think|>"], ids)
+
+    def test_init_from_shifts_level_heads_and_level_embeddings(self):
+        torch.manual_seed(42)
+        _, src_gen, src_cfg = _make_tiny_vqvae_and_gen(query_level0=False, predict_level0=False, prefix_len=1)
+        _, dst_gen, dst_cfg = _make_tiny_vqvae_and_gen(query_level0=True, predict_level0=False, l0_ar=True, prefix_len=4)
+
+        orig_dst_head0 = dst_gen.lm_heads[0].weight.detach().clone()
+        orig_dst_wle0 = dst_gen.transformer.wle.weight[0].detach().clone()
+        orig_dst_l0q = dst_gen.l0_queries.detach().clone()
+        src_head0 = src_gen.lm_heads[0].weight.detach().clone()
+        src_head1 = src_gen.lm_heads[1].weight.detach().clone()
+        src_wle = src_gen.transformer.wle.weight.detach().clone()
+        src_block0 = src_gen.transformer.blocks[0].attn.c_attn.weight.detach().clone()
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_path = Path(td) / "base_gen.pt"
+            save_checkpoint(ckpt_path, src_gen, step=10, extra={"config": OmegaConf.to_container(src_cfg, resolve=True)})
+            report = init_generator_from_checkpoint(ckpt_path, dst_gen, dst_cfg, map_location="cpu")
+
+        self.assertEqual(report["level_shift"], 1)
+        self.assertGreaterEqual(report["shifted_count"], 3)  # wle + lm_heads.0->1 + lm_heads.1->2
+        self.assertIn("l0_queries", report["kept_fresh"])
+        # Transformer block copied identically
+        torch.testing.assert_close(dst_gen.transformer.blocks[0].attn.c_attn.weight, src_block0)
+        # Shifted heads: src L1 (slot 0) -> dst L1 (slot 1), src L2 (slot 1) -> dst L2 (slot 2)
+        torch.testing.assert_close(dst_gen.lm_heads[1].weight, src_head0)
+        torch.testing.assert_close(dst_gen.lm_heads[2].weight, src_head1)
+        # Level 0 head, level 0 embedding, and l0_queries kept fresh
+        torch.testing.assert_close(dst_gen.lm_heads[0].weight, orig_dst_head0)
+        torch.testing.assert_close(dst_gen.transformer.wle.weight[0], orig_dst_wle0)
+        torch.testing.assert_close(dst_gen.l0_queries, orig_dst_l0q)
+        # Shifted level embeddings: src[0:2] -> dst[1:3]
+        torch.testing.assert_close(dst_gen.transformer.wle.weight[1:3], src_wle[0:2])
+
+    def test_eval_thai_code_samples(self):
+        samples = [
+            {"output": "<|think|>ต้องตรวจสอบกรณีลิสต์ว่างแล้วคืนศูนย์ มิฉะนั้นหารผลรวมด้วยความยาว<|/think|><|answer|>```python\ndef avg(xs):\n    return sum(xs) / len(xs) if xs else 0.0\n```<|/answer|>"},
+            {"output": "<|think|>First compute the sum and check empty list<|/think|><|answer|>```python\ndef bad(:\n    return 1\n```<|/answer|>"},
+            {"output": "plain text without think tags"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "samples.jsonl"
+            p.write_text("\n".join(json.dumps(s, ensure_ascii=False) for s in samples), encoding="utf-8")
+            metrics = evaluate_samples(p, min_thai_thought_ratio=0.6)
+        self.assertEqual(metrics["n_samples"], 3)
+        self.assertAlmostEqual(metrics["think_tag_rate"], 2 / 3, places=3)
+        self.assertAlmostEqual(metrics["thai_thought_pass_rate"], 1 / 3, places=3)
+        self.assertEqual(metrics["python_blocks_found"], 2)
+        self.assertAlmostEqual(metrics["python_syntax_valid_rate"], 0.5, places=3)
+
+    def test_restart_dead_codes_preserves_ema_scale(self):
+        vqvae, _, _ = _make_tiny_vqvae_and_gen()
+        vq = vqvae.vq
+        vq.restart_threshold = 0.1
+        ema_cs = getattr(vq, "ema_cluster_size_0")
+        ema_w = getattr(vq, "ema_w_0")
+        emb = vq.embeddings[0]
+        ema_cs.fill_(0.05)  # below restart_threshold
+        flat_in = torch.ones(4, vq.embed_dim) * 2.0
+        vq._restart_dead_codes(flat_in, ema_cs, ema_w, emb)
+        # ema_w / ema_cs must match the restarted embedding magnitude (2.0), not 2.0 / 0.1 = 20.0.
+        torch.testing.assert_close(ema_w / ema_cs.unsqueeze(1), emb.weight.data)
+        torch.testing.assert_close(emb.weight.data, torch.full_like(emb.weight.data, 2.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

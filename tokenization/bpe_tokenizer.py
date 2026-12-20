@@ -2,14 +2,33 @@ from tokenization.tokenizer import Tokenizer
 import regex as re
 import pickle
 
+# Keep Unicode combining marks (\p{M}) attached to base letters (\p{L}) so
+# Thai tone marks and above/below vowels are never split off before BPE merges.
+THAI_CODE_PRETOKENIZE_PATTERN = (
+    r"""'(?:[sdmt]|ll|ve|re)| ?[\p{L}\p{M}]+| ?\p{N}{1,3}| ?[^\s\p{L}\p{M}\p{N}]+|\s*[\r\n]+|\s+(?!\S)|\s+"""
+)
+# Improved v2 pre-tokenizer for Thai + English + Code:
+# - Separates Thai Unicode runs (keeping combining vowels/tone marks intact) from Latin/other scripts
+#   even when written without spaces (e.g. "ใช้Pythonเขียน" -> ["ใช้", "Python", "เขียน"]).
+# - Preserves clean newlines ([\r\n]+) and exact 4-space / 2-space / tab indentation runs for Python/JS.
+# - Chunks digits to 1-3 chars for better math/code generalization.
+THAI_CODE_V2_PRETOKENIZE_PATTERN = (
+    r"""'(?:[sdmt]|ll|ve|re)| ?[\u0E01-\u0E4F]+| ?(?:(?![\u0E00-\u0E7F])[\p{L}\p{M}])+| ?\p{N}{1,3}| ?[^\s\p{L}\p{M}\p{N}]+|[\r\n]+|\t+| {4}| {2}|\s+(?!\S)|\s+"""
+)
+LEGACY_GPT2_PRETOKENIZE_PATTERN = (
+    r"""'(?:[sdmt]|ll|ve|re)| ?[\p{L}\p{M}]+| ?\p{N}+| ?[^\s\p{L}\p{M}\p{N}]+|\s+(?!\S)|\s+"""
+)
+
 
 class BPETokenizer(Tokenizer):
-    def __init__(self, vocab, merges, special_tokens=None):
+    def __init__(self, vocab, merges, special_tokens=None, pretokenize_pattern=None):
         super().__init__()
         self.vocab = vocab
         self.reverse_vocab = {value: key for key, value in vocab.items()}
         self.merges = {merge: idx for idx, merge in enumerate(merges)}
         self.vocab_size = len(vocab)
+        self.pretokenize_pattern = pretokenize_pattern or LEGACY_GPT2_PRETOKENIZE_PATTERN
+        self._pretokenize_re = re.compile(self.pretokenize_pattern)
         
         self.special_tokens = dict(special_tokens) if special_tokens else {}
         # Resolve special token ids from vocab when possible; fall back to legacy enumeration.
@@ -30,7 +49,14 @@ class BPETokenizer(Tokenizer):
             vocab = pickle.load(file)
         with open(config.merges_file_path, 'rb') as file:
             merges = pickle.load(file)
-        return BPETokenizer(vocab, merges, config.special_tokens)
+        pattern = getattr(config, 'pretokenize_pattern', None)
+        if pattern == 'thai_code_v2':
+            pattern = THAI_CODE_V2_PRETOKENIZE_PATTERN
+        elif pattern == 'thai_code':
+            pattern = THAI_CODE_PRETOKENIZE_PATTERN
+        elif pattern in (None, 'legacy', 'gpt2'):
+            pattern = LEGACY_GPT2_PRETOKENIZE_PATTERN
+        return BPETokenizer(vocab, merges, config.special_tokens, pretokenize_pattern=pattern)
     
     def _get_byte_pairs(self, byt_str):
         byte_pairs = []
@@ -47,9 +73,7 @@ class BPETokenizer(Tokenizer):
         else:
             text = [text]
         
-        pattern = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
-            
-        text = [re.findall(pattern, chunk) if (chunk and chunk not in special_tokens) else [chunk] for chunk in text]
+        text = [self._pretokenize_re.findall(chunk) if (chunk and chunk not in special_tokens) else [chunk] for chunk in text]
 
         parse_word = lambda word: tuple(bytes([byt])for byt in word)
                     

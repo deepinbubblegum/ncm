@@ -34,9 +34,34 @@ from pathlib import Path
 import numpy as np
 import regex as re
 
-from tokenization.bpe_tokenizer import BPETokenizer
+from tokenization.bpe_tokenizer import (
+    BPETokenizer,
+    LEGACY_GPT2_PRETOKENIZE_PATTERN,
+    THAI_CODE_PRETOKENIZE_PATTERN,
+    THAI_CODE_V2_PRETOKENIZE_PATTERN,
+)
 
-GPT2_PRETOKENIZE = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""")
+GPT2_PRETOKENIZE = re.compile(LEGACY_GPT2_PRETOKENIZE_PATTERN)
+THAI_CODE_PRETOKENIZE = re.compile(THAI_CODE_PRETOKENIZE_PATTERN)
+THAI_CODE_V2_PRETOKENIZE = re.compile(THAI_CODE_V2_PRETOKENIZE_PATTERN)
+THINK_SPECIAL_TOKENS = {
+    "think_start": "<|think|>",
+    "think_end": "<|/think|>",
+    "answer_start": "<|answer|>",
+    "answer_end": "<|/answer|>",
+    "user_token": "<|user|>",
+    "assistant_token": "<|assistant|>",
+}
+
+
+def get_pretokenize_pattern(mode: str) -> str:
+    if mode == "thai_code_v2":
+        return THAI_CODE_V2_PRETOKENIZE_PATTERN
+    if mode == "thai_code":
+        return THAI_CODE_PRETOKENIZE_PATTERN
+    if mode == "gpt2":
+        return LEGACY_GPT2_PRETOKENIZE_PATTERN
+    raise ValueError(f"Unknown pretokenizer mode: {mode!r} (expected 'thai_code_v2', 'thai_code', or 'gpt2')")
 
 
 def _clean_text(text: str, keep_whitespace: bool = False) -> str:
@@ -260,22 +285,30 @@ def iter_cached_texts(cache_path: Path, max_docs: int | None = None):
                 break
 
 
-def pretokenize(text: str):
-    for m in GPT2_PRETOKENIZE.findall(text):
+def pretokenize(text: str, pattern: re.Pattern | None = None):
+    pat = pattern or THAI_CODE_PRETOKENIZE
+    for m in pat.findall(text):
         if not m:
             continue
         yield tuple(bytes([b]) for b in m.encode("utf-8"))
 
 
-def build_vocab_and_merges(text_iter, vocab_size: int, special_tokens: list[str], max_docs: int | None = None):
+def build_vocab_and_merges(
+    text_iter,
+    vocab_size: int,
+    special_tokens: list[str],
+    max_docs: int | None = None,
+    pretokenize_pattern: str = THAI_CODE_PRETOKENIZE_PATTERN,
+):
     if vocab_size < 256 + len(special_tokens):
         raise ValueError("vocab_size too small for bytes + special tokens")
 
+    compiled_pat = re.compile(pretokenize_pattern)
     freq = Counter()
     seen = 0
     report_every = 1000
     for text in text_iter:
-        for tok in pretokenize(text):
+        for tok in pretokenize(text, pattern=compiled_pat):
             if len(tok) > 1:
                 freq[tok] += 1
         seen += 1
@@ -363,12 +396,18 @@ def _bytes_to_unicode():
     return dict(zip([chr(n) for n in cs], bs))
 
 
-def train_with_hf_tokenizers(text_iter, vocab_size: int, special_tokens: list[str], max_docs: int | None = None):
-    """Fast BPE training via HuggingFace tokenizers (Rust). Returns (id->bytes vocab, merges)."""
-    from tokenizers import Tokenizer as HFTokenizer
+def train_with_hf_tokenizers(
+    text_iter,
+    vocab_size: int,
+    special_tokens: list[str],
+    max_docs: int | None = None,
+    pretokenize_pattern: str = THAI_CODE_PRETOKENIZE_PATTERN,
+):
+    """Fast BPE training via HuggingFace tokenizers (Rust). Returns (id->bytes vocab, merges, hf_tok)."""
+    from tokenizers import Regex, Tokenizer as HFTokenizer
     from tokenizers.models import BPE as HFBPE
     from tokenizers.trainers import BpeTrainer
-    from tokenizers.pre_tokenizers import ByteLevel
+    from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
 
     texts = []
     for i, t in enumerate(text_iter, 1):
@@ -380,8 +419,19 @@ def train_with_hf_tokenizers(text_iter, vocab_size: int, special_tokens: list[st
     print(f"  training HF BPE on {len(texts)} docs...", flush=True)
 
     tok = HFTokenizer(HFBPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
-    trainer = BpeTrainer(vocab_size=vocab_size, min_frequency=2, special_tokens=special_tokens, show_progress=True)
+    # Split with Thai/code-aware regex FIRST, then apply ByteLevel with use_regex=False
+    # so HF's built-in GPT-2 regex (\p{L} without \p{M}) never splits Thai tone/vowel marks.
+    tok.pre_tokenizer = Sequence([
+        Split(Regex(pretokenize_pattern), behavior="isolated"),
+        ByteLevel(add_prefix_space=False, use_regex=False),
+    ])
+    trainer = BpeTrainer(
+        vocab_size=vocab_size,
+        min_frequency=2,
+        special_tokens=special_tokens,
+        initial_alphabet=ByteLevel.alphabet(),
+        show_progress=True,
+    )
     tok.train_from_iterator(texts, trainer=trainer)
 
     u2b = _bytes_to_unicode()
@@ -401,7 +451,8 @@ def train_with_hf_tokenizers(text_iter, vocab_size: int, special_tokens: list[st
     d = tempfile.mkdtemp()
     p = os.path.join(d, "tok.json")
     tok.save(p)
-    model = json.load(open(p, encoding="utf-8"))["model"]
+    with open(p, encoding="utf-8") as f:
+        model = json.load(f)["model"]
     merges_raw = model.get("merges", [])
     merges = []
     for m in merges_raw:
@@ -523,6 +574,10 @@ def main():
     ap.add_argument("--val-ratio", type=float, default=0.01)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--no-eos", action="store_true")
+    ap.add_argument("--pretokenizer", choices=["thai_code_v2", "thai_code", "gpt2"], default="thai_code_v2",
+                    help="pre-tokenization regex mode (default: thai_code_v2, isolates Thai script + keeps combining marks + clean code indents + 1-3 digit chunks)")
+    ap.add_argument("--include-think-tokens", action="store_true",
+                    help="include <|think|>, <|/think|>, <|answer|>, <|/answer|>, <|user|>, <|assistant|> special tokens")
     ap.add_argument("--slow-python-bpe", action="store_true", help="use pure-Python BPE trainer (slow)")
     ap.add_argument("--keep-cache", action="store_true", help="keep .text_cache.jsonl after completion")
     args = ap.parse_args()
@@ -530,6 +585,9 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     special_tokens = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>"}
+    if args.include_think_tokens:
+        special_tokens.update(THINK_SPECIAL_TOKENS)
+    pretokenize_pattern = get_pretokenize_pattern(args.pretokenizer)
 
     total_limit = args.max_docs or 0
     build_limit = args.vocab_max_docs or (min(total_limit, 5000) if total_limit else 5000)
@@ -543,17 +601,52 @@ def main():
         hf_tok = None
         if use_hf:
             try:
-                print(f"building BPE vocab with HF tokenizers (vocab_size={args.vocab_size}, docs={min(build_limit, cached_docs)})...", flush=True)
-                vocab, merges, hf_tok = train_with_hf_tokenizers(iter_cached_texts(cache_path), args.vocab_size, list(special_tokens.values()), max_docs=build_limit)
+                print(f"building BPE vocab with HF tokenizers (vocab_size={args.vocab_size}, docs={min(build_limit, cached_docs)}, pretokenizer={args.pretokenizer})...", flush=True)
+                vocab, merges, hf_tok = train_with_hf_tokenizers(
+                    iter_cached_texts(cache_path),
+                    args.vocab_size,
+                    list(special_tokens.values()),
+                    max_docs=build_limit,
+                    pretokenize_pattern=pretokenize_pattern,
+                )
             except Exception as e:
                 print(f"HF tokenizer training failed ({e}); falling back to slow Python BPE", flush=True)
                 hf_tok = None
                 use_hf = False
         if not use_hf:
-            print(f"building BPE vocab (vocab_size={args.vocab_size}, docs={min(build_limit, cached_docs)})...", flush=True)
-            vocab, merges = build_vocab_and_merges(iter_cached_texts(cache_path), args.vocab_size, list(special_tokens.values()), max_docs=build_limit)
-        tok = BPETokenizer(vocab, merges, special_tokens=special_tokens)
+            print(f"building BPE vocab (vocab_size={args.vocab_size}, docs={min(build_limit, cached_docs)}, pretokenizer={args.pretokenizer})...", flush=True)
+            vocab, merges = build_vocab_and_merges(
+                iter_cached_texts(cache_path),
+                args.vocab_size,
+                list(special_tokens.values()),
+                max_docs=build_limit,
+                pretokenize_pattern=pretokenize_pattern,
+            )
+        tok = BPETokenizer(vocab, merges, special_tokens=special_tokens, pretokenize_pattern=pretokenize_pattern)
         print(f"vocab ready: {len(vocab)} tokens, {len(merges)} merges", flush=True)
+
+        # Quick script composition diagnostic on a bounded sample.
+        sample_chars = 0
+        thai_chars = 0
+        ascii_alpha = 0
+        digits = 0
+        for i_s, txt in enumerate(iter_cached_texts(cache_path, max_docs=2000)):
+            sample_chars += len(txt)
+            for ch in txt:
+                cp = ord(ch)
+                if 0x0E00 <= cp <= 0x0E7F:
+                    thai_chars += 1
+                elif ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+                    ascii_alpha += 1
+                elif "0" <= ch <= "9":
+                    digits += 1
+        denom = max(sample_chars, 1)
+        script_stats = {
+            "sampled_chars": sample_chars,
+            "thai_ratio": round(thai_chars / denom, 4),
+            "ascii_alpha_ratio": round(ascii_alpha / denom, 4),
+            "digit_ratio": round(digits / denom, 4),
+        }
 
         def iter_split(which):
             n = 0
@@ -588,16 +681,24 @@ def main():
         pickle.dump(vocab, f)
     with (out_dir / f"bpe_merges_{args.vocab_size}.pickle").open("wb") as f:
         pickle.dump(merges, f)
+    if hf_tok is not None:
+        hf_tok.save(str(out_dir / f"tokenizer_hf_{args.vocab_size}.json"))
 
     meta = {
         "vocab_size": args.vocab_size,
+        "pretokenizer": args.pretokenizer,
+        "pretokenize_pattern": pretokenize_pattern,
         "special_tokens": special_tokens,
+        "special_token_ids": tok.special_token_ids,
+        "eos_token_id": tok.eos_token_id,
+        "pad_token_id": tok.pad_token_id,
         "train_tokens": train_total,
         "val_tokens": val_total,
         "train_dtype": str(train_dtype),
         "val_dtype": str(val_dtype),
         "cached_docs": cached_docs,
         "domain_counts": domain_counts,
+        "script_stats": script_stats,
         "vocab_max_docs": build_limit,
         "max_docs": total_limit,
         "source": {

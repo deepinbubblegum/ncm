@@ -462,7 +462,9 @@ class MultiscaleResidualVectorQuantizer(VectorQuantizerBaseClass):
         src = torch.randint(0, flat_input.shape[0], (n_dead,), device=flat_input.device)
         new_vecs = flat_input[src].to(emb_i.weight.dtype)
         emb_i.weight.data[dead] = new_vecs
-        ema_w[dead] = new_vecs
+        # Scale ema_w by restart_threshold so the next EMA update (ema_w / ema_cs)
+        # preserves the restarted vector's magnitude instead of inflating by 1/restart_threshold.
+        ema_w[dead] = new_vecs * self.restart_threshold
         ema_cs[dead] = self.restart_threshold
 
     def forward(self, z):

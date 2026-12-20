@@ -47,15 +47,33 @@ def main():
     shutil.copy2(resolve_path(root, args.tokenizer_ckpt), out_dir / "tokenizer.pt")
     shutil.copy2(resolve_path(root, args.generator_ckpt), out_dir / "generator.pt")
 
-    # optional but useful for unconditional generation
+    # optional but useful for unconditional generation / repetition control
     tok_dir = resolve_path(root, args.tokenizer_ckpt).parent
     unigram = tok_dir / "level0_unigram.pt"
+    if not cfg.get("generation"):
+        cfg.generation = {}
     if unigram.exists():
         shutil.copy2(unigram, out_dir / "level0_unigram.pt")
-        # point model config to it so runtime can load
-        if not cfg.get("generation"):
-            cfg.generation = {}
-        cfg.generation["level0_unigram"] = "level0_unigram.pt:level0_unigram"
+        if not cfg.generation.get("level0_unigram"):
+            cfg.generation["level0_unigram"] = "level0_unigram.pt:level0_unigram"
+
+    # Detect bundled inference stats inside generator.pt (level0_unigram / token_unigram).
+    try:
+        import torch
+        g_ckpt = torch.load(resolve_path(root, args.generator_ckpt), map_location="cpu", weights_only=True)
+        inf = g_ckpt.get("inference") if isinstance(g_ckpt, dict) else None
+        if isinstance(inf, dict):
+            if "level0_unigram" in inf and not cfg.generation.get("level0_unigram"):
+                cfg.generation["level0_unigram"] = "generator.pt:inference.level0_unigram"
+            if "token_unigram" in inf and not cfg.generation.get("frequency_allowance"):
+                cfg.generation["frequency_allowance"] = "generator.pt:inference.token_unigram"
+    except Exception as e:
+        print(f"warning: could not inspect generator inference stats: {e}")
+
+    # Copy meta.json if present so pretokenizer pattern and special ids stay documented.
+    meta_src = data_dir / "meta.json"
+    if meta_src.exists():
+        shutil.copy2(meta_src, out_dir / "meta.json")
 
     # copy bpe files referenced by config
     for key in ("vocab_file_path", "merges_file_path"):

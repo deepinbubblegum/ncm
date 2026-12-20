@@ -17,6 +17,7 @@ from omegaconf import OmegaConf
 from models.vqvae import VQVAE
 from utils.train_utils import (
     compute_level0_unigram,
+    compute_token_unigram,
     cosine_lr,
     get_autocast,
     get_device,
@@ -35,15 +36,28 @@ from utils.train_utils import (
 @torch.no_grad()
 def estimate_loss(model, data, cfg, device):
     model.eval()
-    losses = []
+    ce_losses = []
+    vq_losses = []
+    total_losses = []
+    last_per_lvl = []
     for _ in range(int(cfg.train.eval_batches)):
         x = sample_batch(data, int(cfg.train.batch_size), int(cfg.model.context_length), device)
         with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
-            logits, vq_loss, _, _, _ = model(x)
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1)) + vq_loss
-        losses.append(loss.item())
+            logits, vq_loss, per_lvl_util, _, _ = model(x)
+            ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1))
+            loss = ce + vq_loss
+        ce_losses.append(float(ce.item()))
+        vq_losses.append(float(vq_loss.item()))
+        total_losses.append(float(loss.item()))
+        last_per_lvl = [float(u) for u in per_lvl_util]
     model.train()
-    return float(sum(losses) / max(len(losses), 1))
+    n = max(len(total_losses), 1)
+    return {
+        "val_loss": float(sum(total_losses) / n),
+        "val_ce_loss": float(sum(ce_losses) / n),
+        "val_vq_loss": float(sum(vq_losses) / n),
+        "per_level_util": last_per_lvl,
+    }
 
 
 def main():
@@ -95,22 +109,27 @@ def main():
     model.train()
     optimizer.zero_grad(set_to_none=True)
     running = 0.0
-    history = []
+    running_ce = 0.0
+    running_vq = 0.0
     for step in range(start_step, total_steps):
         lr = cosine_lr(step, total_steps, float(cfg.train.lr), float(cfg.train.min_lr), int(cfg.train.warmup_steps))
         set_lr(optimizer, lr)
 
+        per_level_util = []
+        global_util = 0.0
         for _ in range(grad_accum):
             x = sample_batch(train_data, int(cfg.train.batch_size), int(cfg.model.context_length), device)
             with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
-                logits, vq_loss, _, global_util, _ = model(x)
+                logits, vq_loss, per_level_util, global_util, _ = model(x)
                 ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1))
                 loss = (ce + vq_loss) / grad_accum
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
-            running += loss.item()
+            running += float(loss.item())
+            running_ce += float(ce.item()) / grad_accum
+            running_vq += float(vq_loss.item()) / grad_accum
 
         if float(cfg.train.grad_clip) > 0:
             if scaler.is_enabled():
@@ -126,15 +145,37 @@ def main():
 
         if (step + 1) % log_every == 0:
             avg = running / log_every
-            rec = {"step": step + 1, "lr": lr, "train_loss": avg, "codebook_util": float(global_util)}
-            print(f"step {step+1}/{total_steps} lr={lr:.6g} loss={avg:.4f} codebook_util~={float(global_util):.3f}")
+            avg_ce = running_ce / log_every
+            avg_vq = running_vq / log_every
+            min_lvl_u = min(per_level_util) if per_level_util else 0.0
+            rec = {
+                "step": step + 1,
+                "lr": lr,
+                "train_loss": avg,
+                "ce_loss": avg_ce,
+                "vq_loss": avg_vq,
+                "codebook_util": float(global_util),
+                "min_level_util": float(min_lvl_u),
+            }
+            print(
+                f"step {step+1}/{total_steps} lr={lr:.6g} loss={avg:.4f} "
+                f"(ce={avg_ce:.4f} vq={avg_vq:.4f}) util={float(global_util):.3f} min_lvl={min_lvl_u:.3f}"
+            )
             history.append(rec)
             running = 0.0
+            running_ce = 0.0
+            running_vq = 0.0
 
         if (step + 1) % eval_every == 0 or step + 1 == total_steps:
-            val_loss = estimate_loss(model, val_data, cfg, device)
-            print(f"eval step {step+1}: val_loss={val_loss:.4f}")
-            history.append({"step": step + 1, "val_loss": val_loss})
+            val_metrics = estimate_loss(model, val_data, cfg, device)
+            val_loss = val_metrics["val_loss"]
+            lvl_str = ",".join(f"{u:.2f}" for u in val_metrics["per_level_util"])
+            print(
+                f"eval step {step+1}: val_loss={val_loss:.4f} "
+                f"(ce={val_metrics['val_ce_loss']:.4f} vq={val_metrics['val_vq_loss']:.4f}) "
+                f"per_lvl_util=[{lvl_str}]"
+            )
+            history.append({"step": step + 1, **val_metrics})
             if val_loss < best_val:
                 best_val = val_loss
                 payload_extra = {"config": OmegaConf.to_container(cfg, resolve=True), "history": history, "best_val_loss": best_val}
@@ -149,10 +190,18 @@ def main():
 
     try:
         unigram = compute_level0_unigram(model, train_data, int(cfg.train.batch_size), int(cfg.model.context_length), device, num_batches=min(64, max(8, int(cfg.train.eval_batches))))
-        torch.save({"level0_unigram": unigram.cpu(), "config": OmegaConf.to_container(cfg, resolve=True)}, out_dir / "level0_unigram.pt")
-        print(f"saved {out_dir / 'level0_unigram.pt'}")
+        token_unigram = compute_token_unigram(train_data, int(cfg.model.in_vocab_size))
+        torch.save(
+            {
+                "level0_unigram": unigram.cpu(),
+                "token_unigram": token_unigram.cpu(),
+                "config": OmegaConf.to_container(cfg, resolve=True),
+            },
+            out_dir / "level0_unigram.pt",
+        )
+        print(f"saved {out_dir / 'level0_unigram.pt'} (with token_unigram)")
     except Exception as e:
-        print(f"warning: could not compute level0 unigram: {e}")
+        print(f"warning: could not compute level0/token unigram: {e}")
 
     (out_dir / "metrics.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"done. tokenizer saved to {out_dir / 'tokenizer.pt'}")

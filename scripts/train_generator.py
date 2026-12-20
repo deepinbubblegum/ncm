@@ -1,4 +1,14 @@
-"""Train Next-Concept generator on top of a trained/frozen VQ-VAE tokenizer."""
+"""Train Next-Concept generator on top of a trained/frozen VQ-VAE tokenizer.
+
+Supports:
+- Unconditional pretraining (data.mode: unconditional; default)
+- Conditional / Thai-thinking SFT (data.mode: conditional; loads tokenized prompt->target pairs)
+- All valid NCM level modes:
+    * query_level0=false, predict_level0=false  -> predicts levels 1..K-1 (e.g. TinyStories/OWT)
+    * query_level0=true,  predict_level0=false  -> predicts levels 0..K-1 via learned l0_queries (e.g. LM1B/XSum)
+    * query_level0=false, predict_level0=true   -> predicts levels 0..K-1 from prefix tail (e.g. WMT14)
+- Optional code corruption on ncm_in, per-level loss weights, label smoothing, and EMA weights.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +19,6 @@ import argparse
 import json
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from omegaconf import OmegaConf
@@ -17,14 +26,21 @@ from omegaconf import OmegaConf
 from models.next_concept import NextConceptTransformer
 from models.vqvae import VQVAE
 from utils.train_utils import (
+    EMA,
+    compute_level0_unigram,
+    compute_token_unigram,
     cosine_lr,
     get_autocast,
     get_device,
+    init_generator_from_checkpoint,
     load_bin,
     load_checkpoint,
+    load_conditional_pairs,
     load_yaml,
     resolve_path,
+    resolve_special_token_ids,
     sample_batch,
+    sample_conditional_batch,
     save_checkpoint,
     set_lr,
     set_seed,
@@ -40,88 +56,256 @@ def build_model(cfg, device, root: Path):
     for p in vqvae.parameters():
         p.requires_grad = False
 
-    model = NextConceptTransformer(vqvae_local=vqvae, config=OmegaConf.create(OmegaConf.to_container(cfg.model, resolve=True))).to(device)
+    model = NextConceptTransformer(
+        vqvae_local=vqvae,
+        config=OmegaConf.create(OmegaConf.to_container(cfg.model, resolve=True)),
+    ).to(device)
     return model, vqvae
 
 
 def build_target_layout(model, cfg):
-    vocab_sizes = []
+    """Return (per_position_vocab_sizes, level_slices) matching model(inp) output logits exactly."""
+    vocab_sizes: list[int] = []
+    level_slices: list[tuple[int, int, int, int]] = []  # (level_id, start, end, vocab_size)
+    offset = 0
     if bool(getattr(cfg.model, "predict_level0", False)):
         l0_vocab = int(model.vqvae_local[0].vq.vqvae_vocab_sizes[0])
-        vocab_sizes.extend([l0_vocab] * int(model.levels[0]))
+        l0_len = int(model.levels[0])
+        vocab_sizes.extend([l0_vocab] * l0_len)
+        level_slices.append((0, offset, offset + l0_len, l0_vocab))
+        offset += l0_len
     for i, l in enumerate(model.levels[model._lvl_first:]):
-        vocab_sizes.extend([int(model.vocab_sizes[i])] * int(l))
-    return vocab_sizes
+        lvl_id = i + model._lvl_first
+        l_int = int(l)
+        vs = int(model.vocab_sizes[i])
+        vocab_sizes.extend([vs] * l_int)
+        level_slices.append((lvl_id, offset, offset + l_int, vs))
+        offset += l_int
+    return vocab_sizes, level_slices
 
 
-def compute_loss(model, x, cfg, layout=None, return_per_position=False):
-    # x: [B, seq_len] pre-tokenizer ids
+def corrupt_input_codes(idx, vq_vocab_sizes, levels, max_rate: float, skip_level0: bool = True):
+    """Randomly replace input VQ codes to mitigate coarse-to-fine exposure bias (targets stay clean)."""
+    if max_rate <= 0.0:
+        return idx
+    corrupted = idx.clone()
+    B = idx.shape[0]
+    offset = 0
+    for lvl_i, (lvl_len, vs) in enumerate(zip(levels, vq_vocab_sizes)):
+        end = offset + int(lvl_len)
+        if not (skip_level0 and lvl_i == 0):
+            # One random corruption rate per sample in [0, max_rate].
+            rates = torch.rand((B, 1), device=idx.device) * float(max_rate)
+            mask = torch.rand((B, int(lvl_len)), device=idx.device) < rates
+            rand_codes = torch.randint(0, int(vs), (B, int(lvl_len)), device=idx.device, dtype=idx.dtype)
+            corrupted[:, offset:end] = torch.where(mask, rand_codes, corrupted[:, offset:end])
+        offset = end
+    return corrupted
+
+
+def get_level_weights(cfg, level_slices, device, dtype):
+    raw = getattr(cfg.train, "level_loss_weights", None)
+    if raw is None:
+        return None
+    w = [float(x) for x in raw]
+    if len(w) != len(level_slices):
+        raise ValueError(f"train.level_loss_weights length ({len(w)}) != predicted levels ({len(level_slices)})")
+    return torch.tensor(w, device=device, dtype=dtype)
+
+
+def _encode_prefix_embeddings(model, vqvae, prefix_tokens, cfg):
+    if bool(getattr(cfg.model, "raw_token_prefix", False)):
+        enc = vqvae.encoder
+        if bool(getattr(cfg.model, "contextual_prefix", False)) and len(getattr(enc, "blocks", [])) > 0:
+            return enc.forward_nopos(prefix_tokens)[:, : int(cfg.model.prefix_len), :]
+        return enc.wte(prefix_tokens)[:, : int(cfg.model.prefix_len), :]
+    return vqvae.encode_z(prefix_tokens)[:, : int(cfg.model.prefix_len), :]
+
+
+def compute_loss(
+    model,
+    target_x,
+    cfg,
+    *,
+    prefix_tokens=None,
+    prefix_pad_mask=None,
+    eos_token_id: int = 0,
+    layout=None,
+    return_per_level: bool = False,
+    training: bool = True,
+):
+    """Compute NCM cross-entropy loss with exact target alignment across all level modes."""
     vqvae = model.vqvae_local[0]
+    vq = vqvae.vq
+    query_l0 = bool(getattr(cfg.model, "query_level0", False))
+    predict_l0 = bool(getattr(cfg.model, "predict_level0", False))
+    l0_ar = bool(getattr(cfg.model, "l0_autoregressive", False)) and query_l0
+    if query_l0 and predict_l0:
+        raise ValueError("query_level0 and predict_level0 cannot both be true")
+
+    B = target_x.shape[0]
+    prefix_len = int(cfg.model.prefix_len)
+    if prefix_tokens is None:
+        # Match generate.py (utils/sample_generation.py): unconditional inference uses [eos_token_id].
+        prefix_tokens = torch.full((B, prefix_len), int(eos_token_id), device=target_x.device, dtype=torch.long)
+
     with torch.no_grad():
-        idx = vqvae.encode(x)  # [B, total_levels_len]
-        ncm_in, _ = vqvae.get_ncm_inputs(x)
+        # Encode once and reuse indices for both targets and NCM inputs.
+        idx = vqvae.encode(target_x)  # [B, sum(levels)]
+        corrupt_rate = float(getattr(cfg.train, "code_corruption_high", 0.0) or 0.0) if training else 0.0
+        if corrupt_rate > 0.0:
+            skip_l0 = bool(getattr(cfg.train, "code_corruption_skip_level0", True))
+            idx_in = corrupt_input_codes(idx, vq.vqvae_vocab_sizes, vq.levels, corrupt_rate, skip_level0=skip_l0)
+        else:
+            idx_in = idx
+        ncm_in = vq.idx_to_ncm_input(idx_in)  # [B, sum(levels[1:]), D]
 
-        prefix = torch.full((x.shape[0], int(cfg.model.prefix_len)), int(cfg.model.prefix_pad_token_id), device=x.device)
-        z_prefix = vqvae.encoder.wte(prefix)
-
-        # targets: next-level codes; for query_level0=true, predict_level0=false this excludes level0
-        if bool(getattr(cfg.model, "query_level0", False)) and not bool(getattr(cfg.model, "predict_level0", False)):
-            targets = idx[:, model.levels[0]:]
-        elif bool(getattr(cfg.model, "predict_level0", False)) and not bool(getattr(cfg.model, "query_level0", False)):
+        # Correct target alignment:
+        # - query_level0=False & predict_level0=False -> model predicts levels 1..K-1
+        # - query_level0=True  OR predict_level0=True -> model predicts levels 0..K-1
+        if query_l0 or predict_l0:
             targets = idx
         else:
-            targets = idx
+            targets = idx[:, int(model.levels[0]):]
 
-    inp = torch.cat([z_prefix, ncm_in], dim=1)
-    logits = model(inp)  # [B, T, max_vocab]
+        z_prefix = None if model.use_ctx_encoder else _encode_prefix_embeddings(model, vqvae, prefix_tokens, cfg)
 
-    vocab_sizes = layout or build_target_layout(model, cfg)
+    # Prepend level-0 queries/inputs when query_level0=True.
+    if query_l0:
+        if l0_ar:
+            l0_in = model.build_l0_ar_input(idx_in[:, : int(model.levels[0])], dtype=ncm_in.dtype)
+        else:
+            l0_in = model.build_l0_query_input(B, dtype=ncm_in.dtype)
+        target_in = torch.cat([l0_in, ncm_in], dim=1)
+    else:
+        target_in = ncm_in
+
+    if model.use_ctx_encoder:
+        logits = model(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask)
+    else:
+        inp = torch.cat([z_prefix, target_in], dim=1)
+        logits = model(inp, prefix_pad_mask=prefix_pad_mask)
+
+    if layout is None:
+        vocab_sizes, level_slices = build_target_layout(model, cfg)
+    else:
+        vocab_sizes, level_slices = layout
+
     if logits.shape[1] != len(vocab_sizes):
         raise RuntimeError(f"Logit positions ({logits.shape[1]}) != expected ({len(vocab_sizes)}). Check model config.")
     if targets.shape[1] != len(vocab_sizes):
-        if targets.shape[1] > len(vocab_sizes):
-            targets = targets[:, :len(vocab_sizes)]
-        else:
-            raise RuntimeError(f"Target positions ({targets.shape[1]}) < expected ({len(vocab_sizes)}). Check config alignment.")
+        raise RuntimeError(
+            f"Target positions ({targets.shape[1]}) != expected ({len(vocab_sizes)}) "
+            f"(query_level0={query_l0}, predict_level0={predict_l0}, levels={model.levels})."
+        )
 
-    # Fast path when all target vocabs are same size (common case).
-    if len(set(vocab_sizes)) == 1:
+    label_smoothing = float(getattr(cfg.train, "label_smoothing", 0.0) or 0.0)
+    level_weights = get_level_weights(cfg, level_slices, logits.device, torch.float32)
+
+    # Fast path when uniform vocab, unweighted, and per-level stats aren't requested.
+    if (
+        not return_per_level
+        and level_weights is None
+        and len(set(vocab_sizes)) == 1
+    ):
         vs = vocab_sizes[0]
-        if not return_per_position:
-            return F.cross_entropy(logits[:, :, :vs].reshape(-1, vs), targets.reshape(-1))
-        per_pos = [F.cross_entropy(logits[:, i, :vs], targets[:, i]).detach() for i in range(len(vocab_sizes))]
-        loss = torch.stack(per_pos).mean()
-        return loss, [float(v.item()) for v in per_pos]
+        return F.cross_entropy(
+            logits[:, :, :vs].reshape(-1, vs),
+            targets.reshape(-1),
+            label_smoothing=label_smoothing,
+        )
 
-    per_pos = []
-    total = logits.new_zeros(())
-    for i, vs in enumerate(vocab_sizes):
-        li = F.cross_entropy(logits[:, i, :vs], targets[:, i])
-        per_pos.append(li)
-        total = total + li
-    loss = total / max(len(vocab_sizes), 1)
-    if return_per_position:
-        return loss, [float(v.item()) for v in per_pos]
+    per_level_losses = []
+    total_weighted = logits.new_zeros((), dtype=torch.float32)
+    weight_sum = logits.new_zeros((), dtype=torch.float32)
+    for k, (_, start, end, vs) in enumerate(level_slices):
+        li = F.cross_entropy(
+            logits[:, start:end, :vs].reshape(-1, vs),
+            targets[:, start:end].reshape(-1),
+            label_smoothing=label_smoothing,
+        )
+        per_level_losses.append(li)
+        n_pos = float(end - start)
+        w = (level_weights[k] if level_weights is not None else 1.0) * n_pos
+        total_weighted = total_weighted + li.float() * w
+        weight_sum = weight_sum + w
+
+    loss = total_weighted / weight_sum.clamp_min(1.0)
+    if return_per_level:
+        return loss, {f"L{lvl_id}": float(lv.detach().item()) for (lvl_id, *_), lv in zip(level_slices, per_level_losses)}
     return loss
 
 
 @torch.no_grad()
-def estimate_loss(model, data, cfg, device, layout=None):
+def estimate_loss(model, val_data, cfg, device, *, data_mode="unconditional", eos_token_id=0, pad_id=1, layout=None):
     model.eval()
     losses = []
-    per_pos = None
-    for _ in range(int(cfg.train.eval_batches)):
-        x = sample_batch(data, int(cfg.train.batch_size), int(cfg.vqvae.context_length), device)
+    per_level_acc: dict[str, float] = {}
+    eval_batches = int(cfg.train.eval_batches)
+    for _ in range(eval_batches):
+        if data_mode == "conditional":
+            prefix, target, pad_mask = sample_conditional_batch(val_data, int(cfg.train.batch_size), device, pad_id=pad_id)
+        else:
+            prefix, pad_mask = None, None
+            target = sample_batch(val_data, int(cfg.train.batch_size), int(cfg.vqvae.context_length), device)
         with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
-            loss, pos_losses = compute_loss(model, x, cfg, layout=layout, return_per_position=True)
+            loss, lvl_losses = compute_loss(
+                model,
+                target,
+                cfg,
+                prefix_tokens=prefix,
+                prefix_pad_mask=pad_mask,
+                eos_token_id=eos_token_id,
+                layout=layout,
+                return_per_level=True,
+                training=False,
+            )
         losses.append(float(loss.item()))
-        per_pos = pos_losses if per_pos is None else [a + b for a, b in zip(per_pos, pos_losses)]
+        for k, v in lvl_losses.items():
+            per_level_acc[k] = per_level_acc.get(k, 0.0) + v
     model.train()
-    out = {"val_loss": float(sum(losses) / max(len(losses), 1))}
-    if per_pos:
-        denom = max(len(losses), 1)
-        out["val_loss_per_position"] = [v / denom for v in per_pos]
+    denom = max(len(losses), 1)
+    out = {"val_loss": float(sum(losses) / denom)}
+    if per_level_acc:
+        out["val_loss_per_level"] = {k: v / denom for k, v in per_level_acc.items()}
     return out
+
+
+def build_inference_stats(vqvae, data, data_mode, cfg, device):
+    """Compute level0_unigram and token_unigram to bundle inside generator.pt."""
+    inf = {}
+    try:
+        if data_mode == "conditional":
+            tgt = data["target_ids"]
+            l0 = int(vqvae.vq.levels[0])
+            vocab0 = int(vqvae.vq.vqvae_vocab_sizes[0])
+            counts0 = torch.zeros(vocab0, dtype=torch.float64)
+            bs = max(1, int(cfg.train.batch_size))
+            n_samp = min(tgt.shape[0], bs * 32)
+            for i in range(0, n_samp, bs):
+                x = tgt[i:i + bs].to(device=device, dtype=torch.long)
+                with torch.no_grad():
+                    idx = vqvae.encode(x)
+                counts0 += torch.bincount(idx[:, :l0].reshape(-1).cpu(), minlength=vocab0).to(torch.float64)
+            inf["level0_unigram"] = (counts0 / counts0.sum().clamp_min(1.0)).float()
+            flat = tgt.reshape(-1)
+            vs_in = int(cfg.vqvae.in_vocab_size)
+            valid = flat[(flat >= 0) & (flat < vs_in)]
+            ctok = torch.bincount(valid, minlength=vs_in).to(torch.float64)
+            inf["token_unigram"] = (ctok / ctok.sum().clamp_min(1.0)).float()
+        else:
+            inf["level0_unigram"] = compute_level0_unigram(
+                vqvae,
+                data,
+                int(cfg.train.batch_size),
+                int(cfg.vqvae.context_length),
+                device,
+                num_batches=min(64, max(8, int(cfg.train.eval_batches))),
+            ).cpu()
+            inf["token_unigram"] = compute_token_unigram(data, int(cfg.vqvae.in_vocab_size)).cpu()
+    except Exception as e:
+        print(f"warning: could not compute inference unigram stats: {e}")
+    return inf
 
 
 def main():
@@ -129,11 +313,16 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--device", default=None)
     ap.add_argument("--resume", default=None)
+    ap.add_argument("--init-from", default=None,
+                    help="initialize matching weights from a base generator checkpoint (e.g. Stage 2 -> Stage 3 conditional SFT)")
     args = ap.parse_args()
+    if args.resume and args.init_from:
+        raise ValueError("Use either --resume or --init-from, not both")
 
     root = Path(__file__).resolve().parents[1]
     cfg = load_yaml(args.config)
-    validate_generator_config(cfg)
+    info = validate_generator_config(cfg)
+    data_mode = info["data_mode"]
     out_dir = resolve_path(root, cfg.train.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     OmegaConf.save(cfg, out_dir / "config.yaml")
@@ -142,17 +331,35 @@ def main():
     device = get_device(args.device)
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
-    print(f"device={device}")
+    print(f"device={device} mode={data_mode}")
 
     data_dir = resolve_path(root, cfg.data.dir)
-    train_data = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype))
-    val_data = load_bin(data_dir / cfg.data.val_bin, str(cfg.data.dtype))
+    eos_id, pad_id = resolve_special_token_ids(data_dir, cfg)
+    if data_mode == "unconditional" and int(getattr(cfg.model, "prefix_len", 1)) == 1 and eos_id == pad_id:
+        print(f"warning: eos_token_id ({eos_id}) == pad_token_id ({pad_id}); unconditional prefix may collide with pad mask")
+    print(f"special ids: eos_token_id={eos_id} pad_token_id={pad_id}")
 
-    model, _ = build_model(cfg, device, root)
+    if data_mode == "conditional":
+        train_data = load_conditional_pairs(data_dir / cfg.data.get("train_pairs", "train_pairs.pt"))
+        val_data = load_conditional_pairs(data_dir / cfg.data.get("val_pairs", "val_pairs.pt"))
+        print(f"loaded conditional pairs: train={len(train_data['target_ids'])}, val={len(val_data['target_ids'])}")
+    else:
+        train_data = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype))
+        val_data = load_bin(data_dir / cfg.data.val_bin, str(cfg.data.dtype))
+
+    model, vqvae = build_model(cfg, device, root)
     layout = build_target_layout(model, cfg)
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=float(cfg.train.lr), betas=(0.9, 0.95), weight_decay=float(cfg.train.weight_decay))
+    optimizer = torch.optim.AdamW(
+        (p for p in model.parameters() if p.requires_grad),
+        lr=float(cfg.train.lr),
+        betas=(0.9, 0.95),
+        weight_decay=float(cfg.train.weight_decay),
+    )
     use_scaler = device.type == "cuda" and bool(cfg.train.amp) and str(cfg.train.amp_dtype) == "fp16"
-    scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+    ema_decay = float(cfg.train.get("ema_decay", 0.0) or 0.0)
+    ema = EMA(model, decay=ema_decay) if ema_decay > 0.0 else None
 
     start_step = 0
     history = []
@@ -162,7 +369,27 @@ def main():
         start_step = int(ckpt.get("step", 0)) + 1
         history = list(ckpt.get("history", [])) if isinstance(ckpt, dict) else []
         best_val = float(ckpt.get("best_val_loss", best_val)) if isinstance(ckpt, dict) else best_val
+        if ema is not None and isinstance(ckpt, dict) and "ema" in ckpt:
+            ema.load_state_dict(ckpt["ema"])
         print(f"resumed from {args.resume} at step {start_step}")
+    elif args.init_from:
+        init_path = resolve_path(root, args.init_from)
+        xfer = init_generator_from_checkpoint(init_path, model, cfg, map_location=device)
+        if ema is not None:
+            ema = EMA(model, decay=ema_decay)
+        print(
+            f"initialized from {init_path}: loaded={xfer['loaded_count']} "
+            f"shifted={xfer['shifted_count']} (query_l0: {xfer['src_query_level0']}->{xfer['dst_query_level0']}) "
+            f"skipped_buffers={xfer['skipped_buffers']} skipped_mismatched={len(xfer['skipped_mismatched'])} "
+            f"fresh={len(xfer['kept_fresh'])}"
+        )
+        if xfer["kept_fresh"]:
+            preview = ", ".join(xfer["kept_fresh"][:10])
+            suffix = " ..." if len(xfer["kept_fresh"]) > 10 else ""
+            print(f"  kept fresh params: {preview}{suffix}")
+        if xfer["skipped_mismatched"]:
+            preview = ", ".join(f"{k}:{s1}->{s2}" for k, s1, s2 in xfer["skipped_mismatched"][:6])
+            print(f"  skipped mismatched: {preview}")
 
     grad_accum = int(cfg.train.grad_accum)
     total_steps = int(cfg.train.max_steps)
@@ -178,24 +405,40 @@ def main():
         set_lr(optimizer, lr)
 
         for _ in range(grad_accum):
-            x = sample_batch(train_data, int(cfg.train.batch_size), int(cfg.vqvae.context_length), device)
+            if data_mode == "conditional":
+                prefix, target, pad_mask = sample_conditional_batch(train_data, int(cfg.train.batch_size), device, pad_id=pad_id)
+            else:
+                prefix, pad_mask = None, None
+                target = sample_batch(train_data, int(cfg.train.batch_size), int(cfg.vqvae.context_length), device)
             with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
-                loss = compute_loss(model, x, cfg, layout=layout) / grad_accum
+                loss = compute_loss(
+                    model,
+                    target,
+                    cfg,
+                    prefix_tokens=prefix,
+                    prefix_pad_mask=pad_mask,
+                    eos_token_id=eos_id,
+                    layout=layout,
+                    training=True,
+                ) / grad_accum
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
-            running += loss.item()
+            running += float(loss.item())
 
         if float(cfg.train.grad_clip) > 0:
             if scaler.is_enabled():
                 scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_((p for p in model.parameters() if p.requires_grad), float(cfg.train.grad_clip))
         if scaler.is_enabled():
-            scaler.step(optimizer); scaler.update()
+            scaler.step(optimizer)
+            scaler.update()
         else:
             optimizer.step()
         optimizer.zero_grad(set_to_none=True)
+        if ema is not None:
+            ema.update(model)
 
         if (step + 1) % log_every == 0:
             avg = running / log_every
@@ -204,21 +447,65 @@ def main():
             running = 0.0
 
         if (step + 1) % eval_every == 0 or step + 1 == total_steps:
-            metrics = estimate_loss(model, val_data, cfg, device, layout=layout)
+            backup = ema.apply_to(model) if ema is not None else None
+            metrics = estimate_loss(
+                model,
+                val_data,
+                cfg,
+                device,
+                data_mode=data_mode,
+                eos_token_id=eos_id,
+                pad_id=pad_id,
+                layout=layout,
+            )
             val_loss = float(metrics["val_loss"])
-            print(f"eval step {step+1}: val_loss={val_loss:.4f}")
-            history.append({"step": step + 1, **metrics})
+            lvl_str = " ".join(f"{k}={v:.2f}" for k, v in metrics.get("val_loss_per_level", {}).items())
+            ema_tag = " [EMA]" if ema is not None else ""
+            print(f"eval step {step+1}{ema_tag}: val_loss={val_loss:.4f} | {lvl_str}")
+            history.append({"step": step + 1, "ema": ema is not None, **metrics})
             if val_loss < best_val:
                 best_val = val_loss
-                extra = {"config": OmegaConf.to_container(cfg, resolve=True), "history": history, "best_val_loss": best_val}
+                extra = {
+                    "config": OmegaConf.to_container(cfg, resolve=True),
+                    "history": history,
+                    "best_val_loss": best_val,
+                }
+                if ema is not None:
+                    extra["ema"] = ema.state_dict()
                 save_checkpoint(out_dir / "generator_best.pt", model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
+            if backup is not None:
+                ema.restore(model, backup)
 
         if (step + 1) % save_every == 0 or step + 1 == total_steps:
             ckpt_path = out_dir / f"generator_step_{step+1}.pt"
-            extra = {"config": OmegaConf.to_container(cfg, resolve=True), "history": history, "best_val_loss": best_val}
+            extra = {
+                "config": OmegaConf.to_container(cfg, resolve=True),
+                "history": history,
+                "best_val_loss": best_val,
+            }
+            if ema is not None:
+                extra["ema"] = ema.state_dict()
             save_checkpoint(ckpt_path, model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
             save_checkpoint(out_dir / "generator.pt", model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
             print(f"saved {ckpt_path}")
+
+    # Bundle inference stats (level0_unigram / token_unigram) into final generator.pt (and EMA export if enabled).
+    inf_stats = build_inference_stats(vqvae, train_data, data_mode, cfg, device)
+    final_extra = {
+        "config": OmegaConf.to_container(cfg, resolve=True),
+        "history": history,
+        "best_val_loss": best_val,
+        "inference": inf_stats,
+    }
+    if ema is not None:
+        final_extra["ema"] = ema.state_dict()
+        backup = ema.apply_to(model)
+        save_checkpoint(out_dir / "generator_ema.pt", model, optimizer=None, step=total_steps - 1, extra=final_extra)
+        if bool(cfg.train.get("save_ema_as_default", True)):
+            save_checkpoint(out_dir / "generator.pt", model, optimizer=None, step=total_steps - 1, extra=final_extra)
+        ema.restore(model, backup)
+    else:
+        save_checkpoint(out_dir / "generator.pt", model, optimizer=optimizer, step=total_steps - 1, extra=final_extra, scaler=scaler)
 
     (out_dir / "metrics.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"done. generator saved to {out_dir / 'generator.pt'}")
@@ -226,5 +513,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-

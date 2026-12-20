@@ -1,46 +1,54 @@
-# Tiny multilingual generator (Thai + English + Code) prototype
-# Stage 2: generator (train on frozen VQ-VAE)
+# Improved Thai + English + Code NCM Generator (Stage 2)
+# Sized for RTX 3060 12GB VRAM; includes post_upsample_conv, tie_heads_bias, EMA, and code corruption.
 
 data:
-  dir: data/thai_en_code_mix
+  mode: unconditional
+  dir: data/thai_en_code_mix_32k
   train_bin: train.bin
   val_bin: val.bin
   dtype: uint16
 
 tokenizer:
-  checkpoint_path: outputs/train/thai_en_code_tiny/tokenizer/tokenizer.pt
+  checkpoint_path: outputs/train/thai_en_code_tiny/tokenizer/tokenizer_best.pt
 
 vqvae:
-  in_vocab_size: 16384
+  in_vocab_size: 32768
   context_length: 256
   embed_dim: 256
   n_layers: 4
   compression_factor: 1
-  dropout: 0.1
+  dropout: 0.2
   use_qk_norm: true
   pre_quant_groupnorm: 8
   pre_quant_dropout: 0.0
   enc_positional: false
   dec_positional: true
-  dec_layers: 2
-  vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
+  dec_layers: 3
+  vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
   vector_quantizer_config:
     clss: multiscale_residual_vector_quantizer
     decay: 0.99
     epsilon: 1.0e-05
     commitment_cost: 0.25
+    restart_threshold: 0.1
     learned_l1_sampling: true
     learned_l1_cascade: true
     learned_l1_cascade_base: 4
+    learned_l1_cascade_norm: true
+    learned_l1_cascade_norm_final: true
     learned_all_sampling: false
     quant_resi:
       enabled: true
       ratio: 0.5
       share_mode: 0
       learnable_ratio: false
+    aux:
+      fine_drop:
+        prob: 0.5
+        min_keep: 1
     levels:
       use_manual_levels: true
-      manual_levels: [4, 8, 16, 32, 48, 64, 96, 128, 256]
+      manual_levels: [2, 4, 8, 16, 32, 48, 64, 96, 128, 256]
 
 model:
   n_layer: 8
@@ -51,8 +59,9 @@ model:
   context_length: 257
   prefix_len: 1
   raw_token_prefix: true
+  prefix_eos_token_id: 0
   prefix_pad_token_id: 1
-  vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
+  vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
   predict_level0: false
   query_level0: false
   attn_pattern: block_diagonal
@@ -62,23 +71,31 @@ model:
   rope_base: 100000
   use_qk_norm: true
   use_flex_attention: false
+  post_upsample_conv:
+    enabled: true
+    kernel_size: 3
   tie_heads_to_codebook: true
   tie_heads_learn_scale: true
+  tie_heads_bias: true
 
 train:
   out_dir: outputs/train/thai_en_code_tiny/generator
   seed: 1337
   batch_size: 4
   grad_accum: 16
-  max_steps: 8000
+  max_steps: 12000
   lr: 3.0e-4
   min_lr: 3.0e-5
-  warmup_steps: 200
+  warmup_steps: 300
   weight_decay: 0.05
   grad_clip: 1.0
+  code_corruption_high: 0.15
+  code_corruption_skip_level0: true
+  ema_decay: 0.999
+  save_ema_as_default: true
   amp: true
   amp_dtype: bf16
   log_every: 20
-  eval_every: 200
-  save_every: 500
+  eval_every: 250
+  save_every: 1000
   eval_batches: 10
