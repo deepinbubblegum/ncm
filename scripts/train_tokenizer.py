@@ -82,8 +82,10 @@ def main():
     print(f"device={device}")
 
     data_dir = resolve_path(root, cfg.data.dir)
-    train_data = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype))
-    val_data = load_bin(data_dir / cfg.data.val_bin, str(cfg.data.dtype))
+    train_data = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype), device=device)
+    val_data = load_bin(data_dir / cfg.data.val_bin, str(cfg.data.dtype), device=device)
+    if isinstance(train_data, torch.Tensor):
+        print(f"preloaded train_data ({len(train_data):,} tok) on {train_data.device}, val_data on {val_data.device}")
 
     model = VQVAE(**OmegaConf.to_container(cfg.model, resolve=True)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.train.lr), betas=(0.9, 0.95), weight_decay=float(cfg.train.weight_decay))

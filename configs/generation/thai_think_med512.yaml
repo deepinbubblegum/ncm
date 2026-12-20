@@ -1,0 +1,13 @@
+# Generation config for Medium (12L/768d, ctx=512) conditional Thai-Thinking + EN + Code NCM
+
+model_config: ../../configs/train/thai_think_med512_model.yaml
+checkpoint_dir: outputs/train/thai_think_med512_model
+data_dir: data/thai_think_sft_512
+split: test
+
+samples: 10
+batch_size: 1
+seed: 1
+
+generation:
+  cut_at_eos: true

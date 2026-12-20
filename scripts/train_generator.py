@@ -344,8 +344,10 @@ def main():
         val_data = load_conditional_pairs(data_dir / cfg.data.get("val_pairs", "val_pairs.pt"))
         print(f"loaded conditional pairs: train={len(train_data['target_ids'])}, val={len(val_data['target_ids'])}")
     else:
-        train_data = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype))
-        val_data = load_bin(data_dir / cfg.data.val_bin, str(cfg.data.dtype))
+        train_data = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype), device=device)
+        val_data = load_bin(data_dir / cfg.data.val_bin, str(cfg.data.dtype), device=device)
+        if isinstance(train_data, torch.Tensor):
+            print(f"preloaded train_data ({len(train_data):,} tok) on {train_data.device}, val_data on {val_data.device}")
 
     model, vqvae = build_model(cfg, device, root)
     layout = build_target_layout(model, cfg)

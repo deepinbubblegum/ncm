@@ -107,7 +107,15 @@ def _load_tokenizer(tok_dir: Path, vocab_size: int | None):
         THAI_CODE_PRETOKENIZE_PATTERN if meta.get("pretokenizer", "thai_code") == "thai_code" else LEGACY_GPT2_PRETOKENIZE_PATTERN
     )
     tok = BPETokenizer(vocab, merges, special_tokens=special_tokens, pretokenize_pattern=pattern)
-    return tok, meta
+    hf_json = tok_dir / f"tokenizer_hf_{vs}.json"
+    hf_tok = None
+    if hf_json.is_file():
+        try:
+            from tokenizers import Tokenizer as HFTokenizer
+            hf_tok = HFTokenizer.from_file(str(hf_json))
+        except Exception:
+            hf_tok = None
+    return tok, hf_tok, meta
 
 
 def _pad_1d(ids: list[int], length: int, pad_id: int) -> tuple[list[int], list[bool]]:
@@ -138,6 +146,10 @@ def main():
     ap.add_argument("--hf-dataset", help="Optional HuggingFace dataset id (e.g. iapp/Thai-R1-Distill-SFT)")
     ap.add_argument("--hf-config", default=None)
     ap.add_argument("--hf-split", default="train")
+    ap.add_argument("--hf-code-dataset", default=None,
+                    help="Optional second HF code instruction dataset to mix in (e.g. iamtarun/python_code_instructions_18k_alpaca)")
+    ap.add_argument("--max-code-samples", type=int, default=0,
+                    help="Maximum samples to take from --hf-code-dataset (default: 0 = skip unless > 0)")
     ap.add_argument("--tokenizer-dir", required=True, help="Directory with bpe_vocab_*.pickle, bpe_merges_*.pickle, meta.json")
     ap.add_argument("--vocab-size", type=int, default=None)
     ap.add_argument("--out-dir", required=True)
@@ -155,9 +167,14 @@ def main():
     if not args.input_jsonl and not args.hf_dataset:
         raise ValueError("Provide --input-jsonl or --hf-dataset")
 
-    tok, meta = _load_tokenizer(Path(args.tokenizer_dir), args.vocab_size)
+    tok, hf_tok, meta = _load_tokenizer(Path(args.tokenizer_dir), args.vocab_size)
     eos_id = tok.eos_token_id if tok.eos_token_id is not None else 0
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 1
+
+    def encode_fast(text: str) -> list[int]:
+        if hf_tok is not None:
+            return list(hf_tok.encode(text).ids)
+        return tok.encode(text)
 
     def iter_records():
         if args.input_jsonl:
@@ -165,39 +182,66 @@ def main():
                 for line in f:
                     line = line.strip()
                     if line:
-                        yield json.loads(line)
+                        yield json.loads(line), True
         else:
             from datasets import load_dataset
             ds = load_dataset(args.hf_dataset, args.hf_config, split=args.hf_split, streaming=True)
             for row in ds:
-                yield dict(row)
+                yield dict(row), True
+
+    def iter_code_records():
+        if not args.hf_code_dataset or args.max_code_samples <= 0:
+            return
+        from datasets import load_dataset
+        ds = load_dataset(args.hf_code_dataset, split="train", streaming=True)
+        for row in ds:
+            yield dict(row), False
 
     encoded: list[tuple[list[int], list[int], str, str]] = []
     dropped_empty = 0
     dropped_thai_ratio = 0
     dropped_long = 0
     thought_ratios = []
+    primary_count = 0
+    code_count = 0
 
-    for rec in iter_records():
+    for rec, check_thai in iter_records():
         prompt, think, answer = _extract_fields(rec)
         if not prompt or not answer:
             dropped_empty += 1
             continue
-        if think and args.min_thai_thought_ratio > 0.0:
+        if check_thai and think and args.min_thai_thought_ratio > 0.0:
             ratio = _thai_char_ratio(think)
             if ratio < args.min_thai_thought_ratio:
                 dropped_thai_ratio += 1
                 continue
         prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
-        p_ids = tok.encode(prefix_txt)
-        t_ids = tok.encode(target_txt)
+        p_ids = encode_fast(prefix_txt)
+        t_ids = encode_fast(target_txt)
         if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
             dropped_long += 1
             continue
         if raw_think:
             thought_ratios.append(_thai_char_ratio(raw_think))
         encoded.append((p_ids, t_ids, prefix_txt, target_txt))
-        if args.max_samples and len(encoded) >= args.max_samples:
+        primary_count += 1
+        if args.max_samples and primary_count >= args.max_samples:
+            break
+
+    for rec, _ in iter_code_records():
+        prompt, think, answer = _extract_fields(rec)
+        if not prompt or not answer:
+            dropped_empty += 1
+            continue
+        prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
+        p_ids = encode_fast(prefix_txt)
+        t_ids = encode_fast(target_txt)
+        if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
+            dropped_long += 1
+            continue
+        encoded.append((p_ids, t_ids, prefix_txt, target_txt))
+        code_count += 1
+        if code_count >= args.max_code_samples:
             break
 
     if len(encoded) < 2:
@@ -222,6 +266,9 @@ def main():
     sft_meta = {
         "train_samples": len(train_rows),
         "val_samples": len(val_rows),
+        "primary_samples": primary_count,
+        "code_samples": code_count,
+        "used_hf_fast_tokenizer": hf_tok is not None,
         "prefix_len": args.prefix_len,
         "target_len": args.target_len,
         "eos_token_id": eos_id,

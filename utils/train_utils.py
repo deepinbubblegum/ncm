@@ -17,15 +17,37 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
-def load_bin(path: Path, dtype: str):
+def load_bin(path: Path, dtype: str, *, device=None, preload_max_mb: int = 1024):
+    """Load a token .bin file; preload into GPU/CPU tensor when small for fast vectorized sampling."""
     np_dtype = np.uint16 if str(dtype) == "uint16" else np.uint32
-    return np.memmap(path, dtype=np_dtype, mode="r")
+    mm = np.memmap(path, dtype=np_dtype, mode="r")
+    size_mb = mm.nbytes / (1024 * 1024)
+    if preload_max_mb > 0 and size_mb <= preload_max_mb:
+        # uint16 -> int32 on GPU avoids PyTorch lack of uint16 indexing while using half the VRAM of int64.
+        t_dtype = torch.int32 if np_dtype == np.uint16 else torch.int64
+        arr = np.array(mm, dtype=np.int32 if t_dtype == torch.int32 else np.int64, copy=True)
+        tensor = torch.from_numpy(arr)
+        if device is not None and torch.device(device).type == "cuda":
+            # Only move to GPU if enough free VRAM remains (leave >= 4 GB headroom).
+            try:
+                free_b, _ = torch.cuda.mem_get_info(device)
+                if free_b > arr.nbytes + 4 * (1024 ** 3):
+                    return tensor.to(device=device, dtype=t_dtype)
+            except Exception:
+                pass
+        return tensor
+    return mm
 
 
 def sample_batch(data, batch_size, seq_len, device):
     max_start = len(data) - seq_len - 1
     if max_start <= 0:
         raise ValueError(f"Data too small ({len(data)} tokens) for seq_len={seq_len}")
+    if isinstance(data, torch.Tensor):
+        starts = torch.randint(0, max_start, (int(batch_size),), device=data.device)
+        offs = torch.arange(int(seq_len), device=data.device)
+        x = data[starts[:, None] + offs[None, :]]
+        return x.to(device=device, dtype=torch.long, non_blocking=(data.device.type != torch.device(device).type))
     starts = np.random.randint(0, max_start, size=int(batch_size))
     x = np.stack([np.asarray(data[s:s + seq_len], dtype=np.int64) for s in starts])
     return torch.from_numpy(x).to(device)
@@ -119,7 +141,10 @@ def compute_token_unigram(data, vocab_size: int, max_tokens: int = 2_000_000):
     n = min(len(data), int(max_tokens))
     if n <= 0:
         return torch.full((vocab_size,), 1.0 / max(vocab_size, 1), dtype=torch.float32)
-    sample = np.asarray(data[:n], dtype=np.int64)
+    if isinstance(data, torch.Tensor):
+        sample = data[:n].detach().cpu().numpy().astype(np.int64)
+    else:
+        sample = np.asarray(data[:n], dtype=np.int64)
     sample = sample[(sample >= 0) & (sample < int(vocab_size))]
     counts = np.bincount(sample, minlength=int(vocab_size)).astype(np.float64)
     total = max(float(counts.sum()), 1.0)
