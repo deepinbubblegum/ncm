@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from models.next_concept import NextConceptTransformer
 from models.vqvae import VQVAE
 from scripts.eval_thai_code import evaluate_pass1, evaluate_samples
+from scripts.prepare_sft_data import _extract_fields
 from scripts.prepare_text_data import THINK_SPECIAL_TOKENS, train_with_hf_tokenizers
 from scripts.train_generator import build_target_layout, compute_loss
 from tokenization.bpe_tokenizer import BPETokenizer, THAI_CODE_PRETOKENIZE_PATTERN
@@ -239,6 +240,19 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertEqual(res["total"], 20)
         self.assertEqual(res["passed"], 20, msg=f"Failures: {res['failures']}")
         self.assertEqual(res["pass_at_1"], 1.0)
+
+    def test_extract_fields_supports_chatml_messages_and_think_tags(self):
+        rec = {
+            "messages": [
+                {"role": "system", "content": "คุณคือผู้ช่วยเขียนโค้ด Python"},
+                {"role": "user", "content": "เขียนฟังก์ชันบวกเลข"},
+                {"role": "assistant", "content": "<think>รับ a และ b แล้วคืนค่า a + b</think>\n```python\ndef add(a, b):\n    return a + b\n```"},
+            ]
+        }
+        prompt, think, answer = _extract_fields(rec)
+        self.assertIn("เขียนฟังก์ชันบวกเลข", prompt)
+        self.assertIn("รับ a และ b", think)
+        self.assertIn("def add(a, b):", answer)
 
 
 if __name__ == "__main__":

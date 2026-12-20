@@ -44,6 +44,32 @@ def _thai_char_ratio(text: str) -> float:
 
 def _extract_fields(obj: dict) -> tuple[str, str, str]:
     import re
+    messages = obj.get("messages")
+    if isinstance(messages, list) and messages:
+        sys_parts = []
+        user_txt = ""
+        asst_txt = ""
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role", "")).lower()
+            content = str(msg.get("content", "")).strip()
+            if role == "system" and content:
+                sys_parts.append(content)
+            elif role == "user" and content:
+                user_txt = content
+            elif role == "assistant" and content:
+                asst_txt = content
+        prompt = ("\n".join(sys_parts) + "\n\n" + user_txt).strip() if sys_parts and user_txt else user_txt
+        think = ""
+        answer_str = asst_txt
+        if "<think>" in answer_str and "</think>" in answer_str:
+            m = re.search(r"<think>(.*?)</think>\s*(.*)", answer_str, flags=re.DOTALL)
+            if m:
+                think = m.group(1).strip()
+                answer_str = m.group(2).strip()
+        return prompt, think, answer_str
+
     prompt = (
         obj.get("prompt")
         or obj.get("question")
@@ -150,6 +176,10 @@ def main():
                     help="Optional second HF code instruction dataset to mix in (e.g. iamtarun/python_code_instructions_18k_alpaca)")
     ap.add_argument("--max-code-samples", type=int, default=0,
                     help="Maximum samples to take from --hf-code-dataset (default: 0 = skip unless > 0)")
+    ap.add_argument("--hf-thai-code-dataset", default=None,
+                    help="Optional Thai-prompted Python code HF dataset (e.g. wannaphong/verifiable-pythonic-function-calling-lite-thai)")
+    ap.add_argument("--max-thai-code-samples", type=int, default=0,
+                    help="Maximum samples to take from --hf-thai-code-dataset (default: 0 = skip unless > 0)")
     ap.add_argument("--tokenizer-dir", required=True, help="Directory with bpe_vocab_*.pickle, bpe_merges_*.pickle, meta.json")
     ap.add_argument("--vocab-size", type=int, default=None)
     ap.add_argument("--out-dir", required=True)
@@ -197,6 +227,14 @@ def main():
         for row in ds:
             yield dict(row), False
 
+    def iter_thai_code_records():
+        if not args.hf_thai_code_dataset or args.max_thai_code_samples <= 0:
+            return
+        from datasets import load_dataset
+        ds = load_dataset(args.hf_thai_code_dataset, split="train", streaming=True)
+        for row in ds:
+            yield dict(row), False
+
     encoded: list[tuple[list[int], list[int], str, str]] = []
     dropped_empty = 0
     dropped_thai_ratio = 0
@@ -204,6 +242,7 @@ def main():
     thought_ratios = []
     primary_count = 0
     code_count = 0
+    thai_code_count = 0
 
     for rec, check_thai in iter_records():
         prompt, think, answer = _extract_fields(rec)
@@ -244,6 +283,22 @@ def main():
         if code_count >= args.max_code_samples:
             break
 
+    for rec, _ in iter_thai_code_records():
+        prompt, think, answer = _extract_fields(rec)
+        if not prompt or not answer:
+            dropped_empty += 1
+            continue
+        prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
+        p_ids = encode_fast(prefix_txt)
+        t_ids = encode_fast(target_txt)
+        if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
+            dropped_long += 1
+            continue
+        encoded.append((p_ids, t_ids, prefix_txt, target_txt))
+        thai_code_count += 1
+        if thai_code_count >= args.max_thai_code_samples:
+            break
+
     if len(encoded) < 2:
         raise ValueError(f"Need at least 2 valid SFT samples, got {len(encoded)}")
 
@@ -268,6 +323,7 @@ def main():
         "val_samples": len(val_rows),
         "primary_samples": primary_count,
         "code_samples": code_count,
+        "thai_code_samples": thai_code_count,
         "used_hf_fast_tokenizer": hf_tok is not None,
         "prefix_len": args.prefix_len,
         "target_len": args.target_len,
