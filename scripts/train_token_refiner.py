@@ -154,6 +154,65 @@ def corrupt_latent(
     return out
 
 
+def corrupt_latent_mixed(
+    vqvae: VQVAE,
+    x: torch.Tensor,
+    z_q: torch.Tensor,
+    *,
+    noise_std: float = 0.15,
+    swap_prob: float = 0.08,
+    knn_tables: list[torch.Tensor] | None = None,
+    knn_swap_prob: float = 0.15,
+    knn_last_levels: int = 2,
+    drop_min_keep_frac: float = 0.7,
+    mode_pick: int | None = None,
+) -> tuple[torch.Tensor, str]:
+    """Mixed refiner corruption: 1/3 level-drop truncation, 1/3 fine kNN codebook swap, 1/3 noise+swap."""
+    pick_mode = int(mode_pick) if mode_pick is not None else int(torch.randint(0, 3, (1,)).item())
+    vq = vqvae.vq
+    n_lvl = len(vq.levels)
+    if pick_mode == 0 and n_lvl >= 2:
+        idx = vqvae.encode(x)
+        min_k = max(1, int(round(n_lvl * float(drop_min_keep_frac))))
+        max_k = max(min_k, n_lvl - 1)
+        keep_k = int(torch.randint(min_k, max_k + 1, (1,)).item())
+        B = idx.size(0)
+        L_full = int(vq.levels[-1])
+        z_hat = torch.zeros((B, L_full, z_q.size(-1)), device=z_q.device, dtype=z_q.dtype)
+        offset = 0
+        for lvl_i in range(keep_k):
+            end = offset + int(vq.levels[lvl_i])
+            z_lvl = vq.embeddings[lvl_i](idx[:, offset:end])
+            z_hat, _ = vq.get_next_autoregressive_input(lvl_i, z_hat, z_lvl)
+            offset = end
+        return z_hat, f"drop@{keep_k}"
+    if pick_mode == 1 and knn_tables is not None and n_lvl >= 1:
+        idx = vqvae.encode(x)
+        idx_mut = idx.clone()
+        start_lvl = max(0, n_lvl - int(knn_last_levels))
+        offset = 0
+        for lvl_i, lvl_len in enumerate(vq.levels):
+            end = offset + int(lvl_len)
+            if lvl_i >= start_lvl and lvl_i < len(knn_tables):
+                tbl = knn_tables[lvl_i].to(idx.device)
+                mask = torch.rand((idx.size(0), int(lvl_len)), device=idx.device) < float(knn_swap_prob)
+                pick = torch.randint(0, tbl.size(1), (idx.size(0), int(lvl_len)), device=idx.device)
+                repl = tbl[idx[:, offset:end].clamp(0, tbl.size(0) - 1), pick].to(idx.dtype)
+                idx_mut[:, offset:end] = torch.where(mask, repl, idx_mut[:, offset:end])
+            offset = end
+        B = idx_mut.size(0)
+        L_full = int(vq.levels[-1])
+        z_hat = torch.zeros((B, L_full, z_q.size(-1)), device=z_q.device, dtype=z_q.dtype)
+        offset = 0
+        for lvl_i, lvl_len in enumerate(vq.levels):
+            end = offset + int(lvl_len)
+            z_lvl = vq.embeddings[lvl_i](idx_mut[:, offset:end])
+            z_hat, _ = vq.get_next_autoregressive_input(lvl_i, z_hat, z_lvl)
+            offset = end
+        return z_hat, "knn_swap"
+    return corrupt_latent(z_q, noise_std=noise_std, swap_prob=swap_prob), "noise_swap"
+
+
 def compute_refiner_copy_loss(
     refined_logits: torch.Tensor,
     base_logits: torch.Tensor,
@@ -283,6 +342,9 @@ def main():
     ap.add_argument("--prefix-context-length", type=int, default=256)
     ap.add_argument("--latent-noise-std", type=float, default=0.15, help="Latent Gaussian noise scale (relative to latent std) for prefix-copy training")
     ap.add_argument("--latent-swap-prob", type=float, default=0.08, help="Latent position swap prob simulating real VQ code swaps")
+    ap.add_argument("--mixed-corruption", action="store_true", help="Mix level-drop, codebook kNN swap, and noise+swap")
+    ap.add_argument("--knn-k", type=int, default=8)
+    ap.add_argument("--knn-swap-prob", type=float, default=0.15)
     ap.add_argument("--err-ce-weight", type=float, default=4.0)
     ap.add_argument("--keep-kl-weight", type=float, default=2.0)
     ap.add_argument("--copy-loss-weight", type=float, default=1.0)
@@ -341,6 +403,11 @@ def main():
     train_bin = load_bin(data_dir / "train.bin", "uint16", device=device)
     val_bin = load_bin(data_dir / "val.bin", "uint16", device=device)
     ident_token_mask = None
+    refiner_knn_tables = None
+    if args.mixed_corruption:
+        from scripts.train_generator import build_codebook_knn_tables
+        refiner_knn_tables = build_codebook_knn_tables(vqvae.vq, k=args.knn_k)
+        print(f"Mixed refiner corruption enabled (level-drop + kNN-{args.knn_k} swap p={args.knn_swap_prob} + noise/swap)")
     if args.use_prefix_copy and (data_dir / f"bpe_vocab_{vocab_size}.pickle").is_file():
         pre_tok = _load_bpe_from_dir(data_dir, vocab_size)
         ident_token_mask = build_ascii_ident_token_mask(pre_tok, vocab_size, device=device)
@@ -402,7 +469,14 @@ def main():
                     z = vqvae._encode_pre_quant(x)
                     z_q, *_ = vqvae.vq(z)
                     # Corrupt in latent space so errors appear in BOTH dec_hidden and base_logits simultaneously.
-                    z_noisy = corrupt_latent(z_q, noise_std=args.latent_noise_std, swap_prob=args.latent_swap_prob)
+                    if args.mixed_corruption:
+                        z_noisy, _ = corrupt_latent_mixed(
+                            vqvae, x, z_q,
+                            noise_std=args.latent_noise_std, swap_prob=args.latent_swap_prob,
+                            knn_tables=refiner_knn_tables, knn_swap_prob=args.knn_swap_prob,
+                        )
+                    else:
+                        z_noisy = corrupt_latent(z_q, noise_std=args.latent_noise_std, swap_prob=args.latent_swap_prob)
                     dec_h = vqvae.decoder.forward_hidden(z_noisy)
                     base_logits = vqvae.decoder.output_layer(dec_h)
                     prev_ids = base_logits.argmax(dim=-1)

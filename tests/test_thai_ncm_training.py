@@ -862,6 +862,59 @@ class TestThaiNCMTraining(unittest.TestCase):
         safe_out = ref.refine_parallel(dec_h, base_logits, wte, out_head, base_tokens=prev_ids, prefix_ids=pfx, prefix_pad_mask=all_pad_pm)
         self.assertTrue(torch.isfinite(safe_out).all())
 
+    def test_knn_corruption_residual_recompute_and_mixed_refiner_corruption(self):
+        from scripts.train_generator import (
+            build_codebook_knn_tables,
+            corrupt_input_codes,
+            recompute_residual_targets,
+        )
+        from scripts.train_token_refiner import corrupt_latent_mixed
+
+        torch.manual_seed(11)
+        vqvae, _, _ = _make_tiny_vqvae_and_gen(query_level0=True, prefix_len=2)
+        vq = vqvae.vq
+        x = torch.randint(0, vqvae.in_vocab_size, (2, vq.levels[-1]))
+        idx = vqvae.encode(x)
+
+        # 1. kNN tables exclude self and have valid range [0, V).
+        tables = build_codebook_knn_tables(vq, k=4)
+        self.assertEqual(len(tables), len(vq.levels))
+        for lvl_i, tbl in enumerate(tables):
+            v = vq.embeddings[lvl_i].weight.size(0)
+            self.assertEqual(tbl.shape, (v, min(4, v - 1)))
+            self.assertFalse((tbl == torch.arange(v).unsqueeze(1)).any())
+
+        # 2. corrupt_input_codes with kNN and per-level rates skips level 0 and only picks kNN neighbors.
+        l0_len = int(vq.levels[0])
+        level_rates = [0.0] + [1.0] * (len(vq.levels) - 1)
+        idx_knn = corrupt_input_codes(
+            idx, vq.vqvae_vocab_sizes, vq.levels, max_rate=0.0,
+            skip_level0=True, knn_tables=tables, level_rates=level_rates,
+        )
+        self.assertTrue(torch.equal(idx_knn[:, :l0_len], idx[:, :l0_len]))
+        self.assertEqual(idx_knn.shape, idx.shape)
+
+        # 3. recompute_residual_targets produces valid code indices and preserves level 0.
+        z_pre = vqvae._encode_pre_quant(x)
+        new_tgt = recompute_residual_targets(vq, z_pre, idx_knn)
+        self.assertEqual(new_tgt.shape, idx.shape)
+        self.assertTrue(torch.equal(new_tgt[:, :l0_len], idx_knn[:, :l0_len]))
+        offset = 0
+        for lvl_len, vs in zip(vq.levels, vq.vqvae_vocab_sizes):
+            end = offset + int(lvl_len)
+            self.assertTrue(((new_tgt[:, offset:end] >= 0) & (new_tgt[:, offset:end] < int(vs))).all())
+            offset = end
+
+        # 4. Mixed refiner corruption covers all 3 modes cleanly.
+        z_q, *_ = vq(z_pre)
+        for m, expected_prefix in ((0, "drop@"), (1, "knn_swap"), (2, "noise_swap")):
+            zm, label = corrupt_latent_mixed(
+                vqvae, x, z_q, knn_tables=tables, knn_swap_prob=0.5, mode_pick=m,
+            )
+            self.assertEqual(zm.shape, z_q.shape)
+            self.assertTrue(torch.isfinite(zm).all())
+            self.assertTrue(label.startswith(expected_prefix), f"expected {expected_prefix}, got {label}")
+
     def test_per_level_temperature_and_code_guards_and_rerank(self):
         import json
         from types import SimpleNamespace

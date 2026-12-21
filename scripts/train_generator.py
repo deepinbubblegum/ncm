@@ -86,21 +86,87 @@ def build_target_layout(model, cfg):
     return vocab_sizes, level_slices
 
 
-def corrupt_input_codes(idx, vq_vocab_sizes, levels, max_rate: float, skip_level0: bool = True):
-    """Randomly replace input VQ codes to mitigate coarse-to-fine exposure bias (targets stay clean)."""
-    if max_rate <= 0.0:
+@torch.no_grad()
+def build_codebook_knn_tables(vq, k: int = 8) -> list[torch.Tensor]:
+    """Precompute top-k nearest neighbor code indices (excluding self) for each VQ level."""
+    tables: list[torch.Tensor] = []
+    for emb in vq.embeddings:
+        w = emb.weight.detach().float()
+        v = w.size(0)
+        kk = max(1, min(int(k), v - 1))
+        # Chunked L2 distance computation so 8192x8192 stays low-memory on GPU/CPU.
+        out = torch.empty((v, kk), dtype=torch.long, device=w.device)
+        w_sq = (w * w).sum(dim=-1, keepdim=True)
+        chunk = 1024
+        for s in range(0, v, chunk):
+            e = min(s + chunk, v)
+            wc = w[s:e]
+            dists = w_sq[s:e] + w_sq.t() - 2.0 * (wc @ w.t())
+            row_idx = torch.arange(s, e, device=w.device)
+            dists[torch.arange(e - s, device=w.device), row_idx] = float("inf")
+            out[s:e] = torch.topk(dists, k=kk, dim=-1, largest=False).indices
+        tables.append(out)
+    return tables
+
+
+@torch.no_grad()
+def recompute_residual_targets(vq, z: torch.Tensor, idx_in: torch.Tensor) -> torch.Tensor:
+    """Re-quantize residual (z - z_hat_corrupted) per level so finer levels learn to repair coarse errors."""
+    B = idx_in.size(0)
+    L_full = int(vq.levels[-1])
+    z_hat = torch.zeros((B, L_full, z.size(-1)), device=z.device, dtype=z.dtype)
+    new_targets = idx_in.clone()
+    offset = 0
+    for lvl_i, lvl_len in enumerate(vq.levels):
+        li = int(lvl_len)
+        end = offset + li
+        if lvl_i > 0:
+            # Target for level lvl_i is the nearest code to the current residual z - z_hat.
+            res = z - z_hat
+            if li != L_full:
+                res_lvl = F.interpolate(res.transpose(1, 2), size=li, mode="area").transpose(1, 2)
+            else:
+                res_lvl = res
+            w = vq.embeddings[lvl_i].weight.float()
+            rf = res_lvl.reshape(-1, res_lvl.size(-1)).float()
+            d = (rf * rf).sum(dim=-1, keepdim=True) + (w * w).sum(dim=-1).unsqueeze(0) - 2.0 * (rf @ w.t())
+            new_targets[:, offset:end] = d.argmin(dim=-1).view(B, li)
+        # Advance z_hat using the ACTUAL (possibly corrupted) input code at this level.
+        z_q_lvl = vq.embeddings[lvl_i](idx_in[:, offset:end])
+        z_hat, _ = vq.get_next_autoregressive_input(lvl_i, z_hat, z_q_lvl)
+        offset = end
+    return new_targets
+
+
+def corrupt_input_codes(
+    idx,
+    vq_vocab_sizes,
+    levels,
+    max_rate: float,
+    skip_level0: bool = True,
+    knn_tables: list[torch.Tensor] | None = None,
+    level_rates: list[float] | None = None,
+):
+    """Randomly replace input VQ codes to mitigate coarse-to-fine exposure bias."""
+    if max_rate <= 0.0 and not level_rates:
         return idx
     corrupted = idx.clone()
     B = idx.shape[0]
     offset = 0
     for lvl_i, (lvl_len, vs) in enumerate(zip(levels, vq_vocab_sizes)):
         end = offset + int(lvl_len)
-        if not (skip_level0 and lvl_i == 0):
-            # One random corruption rate per sample in [0, max_rate].
-            rates = torch.rand((B, 1), device=idx.device) * float(max_rate)
+        lr_i = float(level_rates[lvl_i]) if (level_rates is not None and lvl_i < len(level_rates)) else float(max_rate)
+        if lr_i > 0.0 and not (skip_level0 and lvl_i == 0):
+            # One random corruption rate per sample in [0, lr_i].
+            rates = torch.rand((B, 1), device=idx.device) * lr_i
             mask = torch.rand((B, int(lvl_len)), device=idx.device) < rates
-            rand_codes = torch.randint(0, int(vs), (B, int(lvl_len)), device=idx.device, dtype=idx.dtype)
-            corrupted[:, offset:end] = torch.where(mask, rand_codes, corrupted[:, offset:end])
+            if knn_tables is not None and lvl_i < len(knn_tables):
+                tbl = knn_tables[lvl_i].to(idx.device)
+                pick = torch.randint(0, tbl.size(1), (B, int(lvl_len)), device=idx.device)
+                repl = tbl[idx[:, offset:end].clamp(0, tbl.size(0) - 1), pick].to(idx.dtype)
+            else:
+                repl = torch.randint(0, int(vs), (B, int(lvl_len)), device=idx.device, dtype=idx.dtype)
+            corrupted[:, offset:end] = torch.where(mask, repl, corrupted[:, offset:end])
         offset = end
     return corrupted
 
@@ -177,20 +243,40 @@ def compute_loss(
         # Encode once and reuse indices for both targets and NCM inputs.
         idx = vqvae.encode(target_x)  # [B, sum(levels)]
         corrupt_rate = float(getattr(cfg.train, "code_corruption_high", 0.0) or 0.0) if training else 0.0
-        if corrupt_rate > 0.0:
+        level_rates = getattr(cfg.train, "code_corruption_level_rates", None) if training else None
+        corrupt_mode = str(getattr(cfg.train, "code_corruption_mode", "uniform") or "uniform").lower()
+        recompute_res = bool(getattr(cfg.train, "recompute_residual_target", False)) if training else False
+        if corrupt_rate > 0.0 or level_rates:
             skip_l0 = bool(getattr(cfg.train, "code_corruption_skip_level0", True))
-            idx_in = corrupt_input_codes(idx, vq.vqvae_vocab_sizes, vq.levels, corrupt_rate, skip_level0=skip_l0)
+            knn_tables = None
+            if corrupt_mode == "knn":
+                knn_k = int(getattr(cfg.train, "code_corruption_knn_k", 8))
+                cache_attr = f"_knn_tables_k{knn_k}"
+                if not hasattr(vq, cache_attr):
+                    setattr(vq, cache_attr, build_codebook_knn_tables(vq, k=knn_k))
+                knn_tables = getattr(vq, cache_attr)
+            idx_in = corrupt_input_codes(
+                idx, vq.vqvae_vocab_sizes, vq.levels, corrupt_rate,
+                skip_level0=skip_l0, knn_tables=knn_tables,
+                level_rates=list(level_rates) if level_rates is not None else None,
+            )
+            if recompute_res:
+                z_pre = vqvae._encode_pre_quant(target_x)
+                idx_tgt = recompute_residual_targets(vq, z_pre, idx_in)
+            else:
+                idx_tgt = idx
         else:
             idx_in = idx
+            idx_tgt = idx
         ncm_in = vq.idx_to_ncm_input(idx_in)  # [B, sum(levels[1:]), D]
 
         # Correct target alignment:
         # - query_level0=False & predict_level0=False -> model predicts levels 1..K-1
         # - query_level0=True  OR predict_level0=True -> model predicts levels 0..K-1
         if query_l0 or predict_l0:
-            targets = idx
+            targets = idx_tgt
         else:
-            targets = idx[:, int(model.levels[0]):]
+            targets = idx_tgt[:, int(model.levels[0]):]
 
         z_prefix = None if model.use_ctx_encoder else _encode_prefix_embeddings(model, vqvae, prefix_tokens, cfg)
 
