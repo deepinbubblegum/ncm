@@ -817,6 +817,51 @@ class TestThaiNCMTraining(unittest.TestCase):
         noisy = corrupt_prev_tokens(ids, 32, p_dup=1.0, p_rand=0.0)
         self.assertTrue(torch.equal(noisy[:, :-1], ids[:, 1:]))
 
+    def test_prompt_copy_refiner_learns_copy_and_handles_all_pad(self):
+        from models.refiner import CausalTokenRefiner
+
+        torch.manual_seed(7)
+        V, D, T, P = 32, 16, 4, 6
+        wte = torch.nn.Embedding(V, D)
+        out_head = torch.nn.Linear(D, V, bias=False)
+        ref = CausalTokenRefiner(
+            hidden_dim=D, d_model=16, n_layer=1, n_head=2,
+            context_length=8, dropout=0.0, use_prefix_copy=True, prefix_context_length=8,
+        )
+        cfg = ref.get_config()
+        self.assertTrue(cfg["use_prefix_copy"])
+        self.assertEqual(cfg["prefix_context_length"], 8)
+
+        dec_h = torch.zeros(2, T, D)
+        # Base codec strongly predicts wrong token 0 everywhere.
+        base_logits = torch.full((2, T, V), -4.0)
+        base_logits[:, :, 0] = 4.0
+        prev_ids = torch.zeros(2, T, dtype=torch.long)
+
+        # Prefix contains unseen target tokens 25 and 27 at different positions.
+        pfx = torch.tensor([[10, 25, 1, 1, 1, 1], [10, 11, 27, 1, 1, 1]], dtype=torch.long)
+        pm = pfx == 1
+        gold = torch.tensor([[25, 25, 25, 25], [27, 27, 27, 27]], dtype=torch.long)
+
+        opt = torch.optim.AdamW(list(ref.parameters()), lr=2e-2)
+        for _ in range(40):
+            opt.zero_grad()
+            logits = ref(dec_h, base_logits, prev_ids, wte, out_head, prefix_ids=pfx, prefix_pad_mask=pm)
+            loss = torch.nn.functional.cross_entropy(logits.reshape(-1, V), gold.reshape(-1))
+            loss.backward()
+            opt.step()
+
+        ref.eval()
+        p_out = ref.refine_parallel(dec_h, base_logits, wte, out_head, base_tokens=prev_ids, prefix_ids=pfx, prefix_pad_mask=pm)
+        c_out = ref.refine_causal(dec_h, base_logits, wte, out_head, prefix_ids=pfx, prefix_pad_mask=pm)
+        self.assertTrue(torch.equal(p_out.argmax(dim=-1), gold))
+        self.assertTrue(torch.equal(c_out, gold))
+
+        # All-pad prefix row must stay finite (zero NaNs).
+        all_pad_pm = torch.ones_like(pm)
+        safe_out = ref.refine_parallel(dec_h, base_logits, wte, out_head, base_tokens=prev_ids, prefix_ids=pfx, prefix_pad_mask=all_pad_pm)
+        self.assertTrue(torch.isfinite(safe_out).all())
+
     def test_two_stage_think_as_prefix_zero_leakage_and_helpers(self):
         import json, pickle, subprocess, sys, tempfile
         from pathlib import Path

@@ -200,11 +200,18 @@ class Generator:
                 codec = self.tokenizer.vqvae
                 dec_h = codec.decoder.forward_hidden(final_latent)
                 base_logits = codec.decoder.output_layer(dec_h)
+                pfx_pad = (prefix == self.pad) if self.pad is not None else None
                 if self.refiner_mode == 'causal':
-                    tokens = self.refiner.refine_causal(dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer)
+                    tokens = self.refiner.refine_causal(
+                        dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer,
+                        prefix_ids=prefix, prefix_pad_mask=pfx_pad,
+                    )
                 else:
                     base_tok = self.pick_tokens(base_logits)
-                    ref_logits = self.refiner.refine_parallel(dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer, base_tokens=base_tok)
+                    ref_logits = self.refiner.refine_parallel(
+                        dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer,
+                        base_tokens=base_tok, prefix_ids=prefix, prefix_pad_mask=pfx_pad,
+                    )
                     tokens = self.pick_tokens(ref_logits)
             else:
                 tokens = self.pick_tokens(self.decoder(final_latent))

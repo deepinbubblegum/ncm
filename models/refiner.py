@@ -29,6 +29,8 @@ class CausalTokenRefiner(nn.Module):
         n_head: int = 4,
         context_length: int = 512,
         dropout: float = 0.1,
+        use_prefix_copy: bool = False,
+        prefix_context_length: int = 256,
     ):
         super().__init__()
         self.hidden_dim = int(hidden_dim)
@@ -36,6 +38,8 @@ class CausalTokenRefiner(nn.Module):
         self.n_layer = int(n_layer)
         self.n_head = int(n_head)
         self.context_length = int(context_length)
+        self.use_prefix_copy = bool(use_prefix_copy)
+        self.prefix_context_length = int(prefix_context_length)
 
         self.h_proj = nn.Linear(self.hidden_dim, self.d_model, bias=True)
         self.tok_proj = nn.Linear(self.hidden_dim, self.d_model, bias=False)
@@ -57,14 +61,102 @@ class CausalTokenRefiner(nn.Module):
         nn.init.zeros_(self.out_proj.weight)
         self.gate = nn.Parameter(torch.tensor(1.0))
 
+        if self.use_prefix_copy:
+            self.pfx_proj = nn.Linear(self.hidden_dim, self.d_model, bias=False)
+            self.pfx_pos_emb = nn.Embedding(self.prefix_context_length, self.d_model)
+            self.copy_ln = LayerNorm(self.d_model)
+            self.copy_q = nn.Linear(self.d_model, self.d_model, bias=False)
+            self.copy_k = nn.Linear(self.d_model, self.d_model, bias=False)
+            self.copy_v = nn.Linear(self.d_model, self.d_model, bias=False)
+            self.copy_ctx_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+            nn.init.zeros_(self.copy_ctx_proj.weight)
+            self.ptr_q = nn.Linear(self.d_model, self.d_model, bias=False)
+            self.ptr_k = nn.Linear(self.d_model, self.d_model, bias=False)
+            self.copy_gate_proj = nn.Linear(self.d_model, 1, bias=True)
+            nn.init.zeros_(self.copy_gate_proj.weight)
+            # Small non-zero initial copy prob (~0.047) gives immediate gradients without disturbing base logits.
+            nn.init.constant_(self.copy_gate_proj.bias, -3.0)
+
         self.register_buffer(
             "causal_mask",
             torch.tril(torch.ones(self.context_length, self.context_length, dtype=torch.bool)).unsqueeze(0).unsqueeze(0),
             persistent=False,
         )
 
+    def _encode_prefix(
+        self,
+        prefix_ids: torch.Tensor,
+        wte: nn.Embedding,
+        prefix_pad_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, P = prefix_ids.shape
+        P_eff = min(P, self.prefix_context_length)
+        p_ids = prefix_ids[:, :P_eff]
+        p_pos = torch.arange(P_eff, device=p_ids.device, dtype=torch.long)
+        p_h = self.pfx_proj(wte(p_ids)) + self.pfx_pos_emb(p_pos)
+        if prefix_pad_mask is None:
+            pad_mask = torch.zeros((B, P_eff), dtype=torch.bool, device=p_ids.device)
+        else:
+            pad_mask = prefix_pad_mask[:, :P_eff].to(device=p_ids.device, dtype=torch.bool)
+        return p_h, pad_mask
+
+    def _apply_prefix_copy(
+        self,
+        x: torch.Tensor,
+        gen_logits: torch.Tensor,
+        output_layer: nn.Linear,
+        prefix_ids: torch.Tensor | None,
+        wte: nn.Embedding,
+        prefix_pad_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not self.use_prefix_copy or prefix_ids is None:
+            delta_h = self.out_proj(self.ln_f(x)) * self.gate
+            return gen_logits + output_layer(delta_h)
+
+        B, T, D = x.shape
+        p_h, pad_mask = self._encode_prefix(prefix_ids, wte, prefix_pad_mask)
+        P = p_h.shape[1]
+        p_ids = prefix_ids[:, :P]
+        # Avoid NaN softmax when a row is completely padded.
+        all_pad = pad_mask.all(dim=-1, keepdim=True)
+        safe_pad = pad_mask & (~all_pad)
+
+        # Cross-attention context fusion
+        xn = self.copy_ln(x)
+        H = self.n_head
+        hd = D // H
+        q = self.copy_q(xn).view(B, T, H, hd).transpose(1, 2)
+        k = self.copy_k(p_h).view(B, P, H, hd).transpose(1, 2)
+        v = self.copy_v(p_h).view(B, P, H, hd).transpose(1, 2)
+        attn_mask = (~safe_pad)[:, None, None, :]  # True = attend
+        ctx = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        ctx = ctx.transpose(1, 2).contiguous().view(B, T, D)
+        x = x + self.copy_ctx_proj(ctx)
+
+        xf = self.ln_f(x)
+        delta_h = self.out_proj(xf) * self.gate
+        vocab_logits = gen_logits + output_layer(delta_h)
+
+        # Pointer-generator copy distribution scattered directly into BPE vocab space.
+        pq = self.ptr_q(xf).float()
+        pk = self.ptr_k(p_h).float()
+        ptr_logits = torch.bmm(pq, pk.transpose(1, 2)) * (D ** -0.5)
+        ptr_logits = ptr_logits.masked_fill(safe_pad.unsqueeze(1), float("-inf"))
+        attn_probs = F.softmax(ptr_logits, dim=-1)
+        attn_probs = attn_probs.masked_fill(all_pad.unsqueeze(1), 0.0)
+
+        V = vocab_logits.size(-1)
+        copy_dist = vocab_logits.new_zeros((B, T, V), dtype=torch.float32)
+        copy_dist.scatter_add_(2, p_ids.unsqueeze(1).expand(B, T, P), attn_probs)
+
+        p_copy = torch.sigmoid(self.copy_gate_proj(xf).float())
+        p_copy = p_copy.masked_fill(all_pad.unsqueeze(1), 0.0)
+        base_probs = F.softmax(vocab_logits.float(), dim=-1)
+        mixed = (1.0 - p_copy) * base_probs + p_copy * copy_dist
+        return mixed.clamp_min(1e-12).log().to(vocab_logits.dtype)
+
     def _causal_hidden(self, dec_hidden: torch.Tensor, prev_tok_emb: torch.Tensor) -> torch.Tensor:
-        """Compute causal residual delta in decoder hidden space [B, T, hidden_dim]."""
+        """Compute causal residual hidden states [B, T, d_model]."""
         B, T, _ = dec_hidden.shape
         pos = torch.arange(T, device=dec_hidden.device, dtype=torch.long)
         x = self.h_proj(dec_hidden) + self.tok_proj(prev_tok_emb) + self.pos_emb(pos)
@@ -72,8 +164,7 @@ class CausalTokenRefiner(nn.Module):
         mask = self.causal_mask[:, :, :T, :T].to(device=dec_hidden.device)
         for blk in self.blocks:
             x = blk(x, attn_mask=mask)
-        x = self.ln_f(x)
-        return self.out_proj(x) * self.gate
+        return x
 
     def forward(
         self,
@@ -84,6 +175,8 @@ class CausalTokenRefiner(nn.Module):
         output_layer: nn.Linear,
         *,
         has_bos: bool = False,
+        prefix_ids: torch.Tensor | None = None,
+        prefix_pad_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Teacher-forced forward pass returning refined logits [B, T, V].
 
@@ -92,31 +185,24 @@ class CausalTokenRefiner(nn.Module):
         """
         B, T, _ = dec_hidden.shape
         if has_bos:
-            prev_emb = wte(prev_ids[:, :T])
+            x = self._causal_hidden(dec_hidden, wte(prev_ids[:, :T]))
+        elif T > 1:
+            emb_shifted = wte(prev_ids[:, : T - 1])
+            bos = self.bos_emb.to(dtype=emb_shifted.dtype, device=emb_shifted.device).expand(B, 1, -1)
+            pos = torch.arange(T, device=dec_hidden.device, dtype=torch.long)
+            tok_part = torch.cat([bos, self.tok_proj(emb_shifted)], dim=1)
+            x = self.drop(self.h_proj(dec_hidden) + tok_part + self.pos_emb(pos))
+            mask = self.causal_mask[:, :, :T, :T].to(device=dec_hidden.device)
+            for blk in self.blocks:
+                x = blk(x, attn_mask=mask)
         else:
-            if T > 1:
-                emb_shifted = wte(prev_ids[:, : T - 1])
-                bos = self.bos_emb.to(dtype=emb_shifted.dtype, device=emb_shifted.device).expand(B, 1, -1)
-                # Build prev_tok_emb in hidden_dim space before tok_proj by skipping tok_proj on BOS cleanly.
-                pos = torch.arange(T, device=dec_hidden.device, dtype=torch.long)
-                tok_part = torch.cat([bos, self.tok_proj(emb_shifted)], dim=1)
-                x = self.drop(self.h_proj(dec_hidden) + tok_part + self.pos_emb(pos))
-                mask = self.causal_mask[:, :, :T, :T].to(device=dec_hidden.device)
-                for blk in self.blocks:
-                    x = blk(x, attn_mask=mask)
-                delta_h = self.out_proj(self.ln_f(x)) * self.gate
-                return base_logits + output_layer(delta_h)
             bos = self.bos_emb.to(dtype=dec_hidden.dtype, device=dec_hidden.device).expand(B, 1, -1)
             pos = torch.arange(1, device=dec_hidden.device, dtype=torch.long)
             x = self.drop(self.h_proj(dec_hidden) + bos + self.pos_emb(pos))
             mask = self.causal_mask[:, :, :1, :1].to(device=dec_hidden.device)
             for blk in self.blocks:
                 x = blk(x, attn_mask=mask)
-            delta_h = self.out_proj(self.ln_f(x)) * self.gate
-            return base_logits + output_layer(delta_h)
-
-        delta_h = self._causal_hidden(dec_hidden, prev_emb)
-        return base_logits + output_layer(delta_h)
+        return self._apply_prefix_copy(x, base_logits, output_layer, prefix_ids, wte, prefix_pad_mask)
 
     @torch.inference_mode()
     def refine_parallel(
@@ -127,10 +213,15 @@ class CausalTokenRefiner(nn.Module):
         output_layer: nn.Linear,
         *,
         base_tokens: torch.Tensor | None = None,
+        prefix_ids: torch.Tensor | None = None,
+        prefix_pad_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One-pass parallel refinement conditioned on base_logits argmax (fast: ~1-2 ms)."""
         toks = base_logits.argmax(dim=-1) if base_tokens is None else base_tokens
-        return self.forward(dec_hidden, base_logits, toks, wte, output_layer, has_bos=False)
+        return self.forward(
+            dec_hidden, base_logits, toks, wte, output_layer,
+            has_bos=False, prefix_ids=prefix_ids, prefix_pad_mask=prefix_pad_mask,
+        )
 
     @torch.inference_mode()
     def refine_causal(
@@ -142,6 +233,8 @@ class CausalTokenRefiner(nn.Module):
         *,
         temperature: float = 0.0,
         top_k: int = 0,
+        prefix_ids: torch.Tensor | None = None,
+        prefix_pad_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sequential causal refinement so each token sees the ACTUAL refined predecessor."""
         B, T, _ = dec_hidden.shape
@@ -158,8 +251,9 @@ class CausalTokenRefiner(nn.Module):
             mask = self.causal_mask[:, :, : t + 1, : t + 1].to(device=device)
             for blk in self.blocks:
                 x = blk(x, attn_mask=mask)
-            delta_h = self.out_proj(self.ln_f(x[:, -1:, :])) * self.gate
-            step_logits = base_logits[:, t, :] + output_layer(delta_h).squeeze(1)
+            step_logits = self._apply_prefix_copy(
+                x[:, -1:, :], base_logits[:, t : t + 1, :], output_layer, prefix_ids, wte, prefix_pad_mask
+            ).squeeze(1)
             if temperature and temperature > 0.0:
                 sl = step_logits.float() / float(temperature)
                 if top_k and top_k > 0:
@@ -174,10 +268,14 @@ class CausalTokenRefiner(nn.Module):
         return out_ids
 
     def get_config(self) -> dict:
-        return {
+        cfg = {
             "hidden_dim": self.hidden_dim,
             "d_model": self.d_model,
             "n_layer": self.n_layer,
             "n_head": self.n_head,
             "context_length": self.context_length,
         }
+        if self.use_prefix_copy:
+            cfg["use_prefix_copy"] = True
+            cfg["prefix_context_length"] = self.prefix_context_length
+        return cfg
