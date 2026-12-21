@@ -21,6 +21,7 @@ import pickle
 from pathlib import Path
 
 from scripts.eval_thai_code import _extract_answer, _extract_python_candidates, _run_python_asserts
+from utils.code_guards import repair_python_identifiers, rerank_code_candidates
 
 
 def export_humaneval_th(out_dir: Path, dataset_id: str = "iapp/openai_humaneval-th", split: str = "test"):
@@ -53,9 +54,17 @@ def export_humaneval_th(out_dir: Path, dataset_id: str = "iapp/openai_humaneval-
     return out_dir / "humaneval_th.jsonl"
 
 
-def score_humaneval_th(bench_jsonl: Path, samples_jsonl: Path | None, *, verify_refs: bool = False, timeout_s: float = 3.0):
+def score_humaneval_th(
+    bench_jsonl: Path,
+    samples_jsonl: Path | None,
+    *,
+    verify_refs: bool = False,
+    timeout_s: float = 3.0,
+    use_code_guards: bool = False,
+    rerank_prompt_doctests: bool = False,
+):
     problems = [json.loads(ln) for ln in bench_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    by_idx = {}
+    by_idx: dict[int, list[str]] = {}
     if not verify_refs:
         if samples_jsonl is None:
             raise ValueError("Provide --samples-jsonl or --verify-refs")
@@ -65,24 +74,34 @@ def score_humaneval_th(bench_jsonl: Path, samples_jsonl: Path | None, *, verify_
                 continue
             obj = json.loads(ln)
             idx = int(obj.get("dataset_index", i))
-            if idx not in by_idx:
-                by_idx[idx] = str(obj.get("output", ""))
+            by_idx.setdefault(idx, []).append(str(obj.get("output", "")))
 
     passed = 0
+    guarded_fixes = 0
     failures = []
     for i, prob in enumerate(problems):
         entry = prob["entry_point"]
         if verify_refs:
             full_code = prob["prompt"] + prob["canonical_solution"]
         else:
-            raw = by_idx.get(i)
-            if raw is None:
+            raws = by_idx.get(i)
+            if not raws:
                 failures.append({"id": prob["id"], "reason": "missing_sample"})
                 continue
-            ans = _extract_answer(raw)
-            cands = _extract_python_candidates(ans)
-            snippet = cands[0] if cands else ans
-            full_code = snippet if f"def {entry}" in snippet else (prob["prompt"] + snippet)
+            built_cands: list[str] = []
+            for raw in raws:
+                ans = _extract_answer(raw)
+                cands = _extract_python_candidates(ans)
+                snippet = cands[0] if cands else ans
+                fc = snippet if f"def {entry}" in snippet else (prob["prompt"] + snippet)
+                if use_code_guards:
+                    fc, fixes = repair_python_identifiers(fc, prompt=prob["prompt"], entry_point=entry)
+                    guarded_fixes += len(fixes)
+                built_cands.append(fc)
+            if rerank_prompt_doctests and len(built_cands) > 1:
+                _, full_code, _ = rerank_code_candidates(built_cands, prompt=prob["prompt"], entry_point=entry)
+            else:
+                full_code = built_cands[0]
         harness = f"{prob['test']}\ncheck({entry})\n"
         ok, reason = _run_python_asserts(full_code, harness, timeout_s=timeout_s)
         if ok:
@@ -90,9 +109,12 @@ def score_humaneval_th(bench_jsonl: Path, samples_jsonl: Path | None, *, verify_
         else:
             failures.append({"id": prob["id"], "reason": reason})
 
+    mode = "canonical_refs" if verify_refs else ("rerank_prompt_doctests" if rerank_prompt_doctests else "samples")
     return {
         "benchmark": str(bench_jsonl),
-        "mode": "canonical_refs" if verify_refs else "samples",
+        "mode": mode,
+        "use_code_guards": bool(use_code_guards),
+        "guarded_fixes": guarded_fixes,
         "total": len(problems),
         "passed": passed,
         "pass_at_1": round(passed / max(len(problems), 1), 4),
@@ -106,6 +128,8 @@ def main():
     ap.add_argument("--dataset-id", default="iapp/openai_humaneval-th")
     ap.add_argument("--samples-jsonl", default=None)
     ap.add_argument("--verify-refs", action="store_true")
+    ap.add_argument("--use-code-guards", action="store_true", help="Apply conservative AST identifier repair before scoring")
+    ap.add_argument("--rerank-prompt-doctests", action="store_true", help="Rerank multiple samples per problem using prompt >>> doctests only")
     ap.add_argument("--timeout", type=float, default=3.0)
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
@@ -120,6 +144,8 @@ def main():
             Path(args.samples_jsonl) if args.samples_jsonl else None,
             verify_refs=bool(args.verify_refs),
             timeout_s=float(args.timeout),
+            use_code_guards=bool(args.use_code_guards),
+            rerank_prompt_doctests=bool(args.rerank_prompt_doctests),
         )
         out = json.dumps(res, ensure_ascii=False, indent=2)
         print(out)
