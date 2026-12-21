@@ -315,6 +315,70 @@ def build_inference_stats(vqvae, data, data_mode, cfg, device, pad_id: int = 1):
     return inf
 
 
+def _load_preview_tokenizer(tok_dir: Path, vocab_size: int):
+    import pickle
+    from tokenization.bpe_tokenizer import (
+        BPETokenizer,
+        LEGACY_GPT2_PRETOKENIZE_PATTERN,
+        THAI_CODE_PRETOKENIZE_PATTERN,
+        THAI_CODE_V2_PRETOKENIZE_PATTERN,
+    )
+    meta = json.loads((tok_dir / "meta.json").read_text(encoding="utf-8"))
+    vocab = pickle.loads((tok_dir / f"bpe_vocab_{vocab_size}.pickle").read_bytes())
+    merges = pickle.loads((tok_dir / f"bpe_merges_{vocab_size}.pickle").read_bytes())
+    pat_name = meta.get("pretokenizer", "thai_code_v2")
+    pat = meta.get("pretokenize_pattern") or {
+        "thai_code_v2": THAI_CODE_V2_PRETOKENIZE_PATTERN,
+        "thai_code": THAI_CODE_PRETOKENIZE_PATTERN,
+    }.get(pat_name, LEGACY_GPT2_PRETOKENIZE_PATTERN)
+    return BPETokenizer(vocab, merges, special_tokens=meta["special_tokens"], pretokenize_pattern=pat)
+
+
+@torch.no_grad()
+def preview_conditional_samples(model, vqvae, tok, cfg, device, *, eos_id: int, pad_id: int):
+    """Generate 2 tiny live Thai samples (math + Python def) at eval time for early go/stop checks."""
+    prompts = [
+        ("math", "ซื้อดินสอ 5 แท่ง ราคาแท่งละ 12 บาท จ่ายธนบัตร 100 บาท จะได้เงินทอนกี่บาท"),
+        ("code", "เขียนฟังก์ชัน is_even(n) ในภาษา Python ที่คืน True ถ้า n เป็นเลขคู่ มิฉะนั้นคืน False"),
+    ]
+    user_tok = tok.special_tokens.get("user_token", "")
+    asst_tok = tok.special_tokens.get("assistant_token", "")
+    prefix_len = int(cfg.model.prefix_len)
+    rows = []
+    for _, p in prompts:
+        formatted = f"{user_tok}{p}{asst_tok}" if (user_tok and asst_tok) else p
+        ids = tok.encode(formatted)[:prefix_len]
+        rows.append(ids + [int(pad_id)] * (prefix_len - len(ids)))
+    prefix_batch = torch.tensor(rows, dtype=torch.long, device=device)
+
+    was_training = model.training
+    model.eval()
+    try:
+        with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
+            _, latents = model.generate(
+                None,
+                prefix_batch,
+                temperature=0.6,
+                top_k=40,
+                top_p=0.95,
+                soft_decisions=True,
+                use_kv_cache=True,
+                return_latent=True,
+            )
+            tok_ids = vqvae.decoder(latents).argmax(dim=-1).tolist()
+        for (tag, _), row in zip(prompts, tok_ids):
+            n_pad = sum(1 for t in row if t == int(pad_id))
+            cut = row[: row.index(int(eos_id))] if int(eos_id) in row else row
+            txt = tok.decode(cut, skip_special_tokens=False)
+            has_think = ("<|think|>" in txt and "<|/think|>" in txt) or ("<think>" in txt and "</think>" in txt)
+            has_def = "def " in txt
+            preview = txt.replace("\n", " \\n ")[:180]
+            print(f"  [preview:{tag}] think={int(has_think)} def={int(has_def)} pad={n_pad}/{len(row)} len={len(cut)} | {preview}")
+    finally:
+        if was_training:
+            model.train()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -326,6 +390,8 @@ def main():
                     help="compile generator with torch.compile (recommended on Linux A100/G4)")
     ap.add_argument("--compile-mode", choices=("full", "blocks"), default="full",
                     help="full: compile entire forward pass (more fusion, clean state_dict); blocks: compile each transformer block")
+    ap.add_argument("--preview-tokenizer-dir", default=None,
+                    help="optional BPE tokenizer dir to print 2 live Thai samples at each conditional eval_every")
     args = ap.parse_args()
     if args.resume and args.init_from:
         raise ValueError("Use either --resume or --init-from, not both")
@@ -364,6 +430,13 @@ def main():
             print(f"preloaded train_data ({len(train_data):,} tok) on {train_data.device}, val_data on {val_data.device}")
 
     model, vqvae = build_model(cfg, device, root)
+    preview_tok = None
+    if data_mode == "conditional" and args.preview_tokenizer_dir:
+        try:
+            preview_tok = _load_preview_tokenizer(resolve_path(root, args.preview_tokenizer_dir), int(cfg.vqvae.in_vocab_size))
+            print(f"live sample preview enabled (tokenizer={args.preview_tokenizer_dir})")
+        except Exception as e:
+            print(f"warning: live sample preview disabled ({e})")
     layout = build_target_layout(model, cfg)
     adamw_kwargs = dict(
         lr=float(cfg.train.lr),
@@ -519,6 +592,11 @@ def main():
                 }
                 save_checkpoint(out_dir / "generator_best.pt", model, optimizer=None, step=step, extra=extra, scaler=None)
                 print(f"saved {out_dir / 'generator_best.pt'} ({time.perf_counter()-t_save:.1f}s)")
+            if preview_tok is not None:
+                try:
+                    preview_conditional_samples(model, vqvae, preview_tok, cfg, device, eos_id=eos_id, pad_id=pad_id)
+                except Exception as e:
+                    print(f"  [preview skipped: {e}]")
             if backup is not None:
                 ema.restore(model, backup)
 
