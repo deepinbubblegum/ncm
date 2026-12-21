@@ -862,6 +862,79 @@ class TestThaiNCMTraining(unittest.TestCase):
         safe_out = ref.refine_parallel(dec_h, base_logits, wte, out_head, base_tokens=prev_ids, prefix_ids=pfx, prefix_pad_mask=all_pad_pm)
         self.assertTrue(torch.isfinite(safe_out).all())
 
+    def test_per_level_temperature_and_code_guards_and_rerank(self):
+        import json
+        from types import SimpleNamespace
+        from utils.code_guards import (
+            mask_forbidden_code_tags,
+            guard_eos_with_ast,
+            repair_python_identifiers,
+            extract_prompt_doctests,
+            rerank_code_candidates,
+        )
+
+        # 1. Per-level temperature validation on generate().
+        _, model, _ = _make_tiny_vqvae_and_gen(query_level0=True, prefix_len=2)
+        model.eval()
+        pfx = torch.zeros(1, model.prefix_len, dtype=torch.long)
+        with self.assertRaises(ValueError):
+            model.generate(None, pfx, temperature=[1.0] * (len(model.levels) + 1))
+        # Valid schedule: stochastic coarse levels -> greedy (0.0) fine levels.
+        temps = [1.0] + [0.0] * (len(model.levels) - 1)
+        out = model.generate(None, pfx, temperature=temps, top_k=0, top_p=1.0)
+        self.assertEqual(out.shape[0], 1)
+
+        # 2. Guard A: mask forbidden structural tags (leave EOS untouched).
+        fake_tok = SimpleNamespace(
+            vocab={0: b"<|endoftext|>", 1: b"<|pad|>", 2: b"<|think|>", 3: b"<|/think|>", 4: b"def"},
+            special_token_ids={"eos_token": 0, "pad_token": 1, "think_start": 2, "think_end": 3},
+        )
+        lg = torch.zeros(1, 2, 5)
+        masked = mask_forbidden_code_tags(lg, fake_tok)
+        self.assertTrue(torch.isneginf(masked[..., 2]).all())
+        self.assertTrue(torch.isneginf(masked[..., 3]).all())
+        self.assertTrue(torch.isfinite(masked[..., 0]).all())
+        self.assertTrue(torch.isfinite(masked[..., 4]).all())
+
+        # AST-guarded EOS rejects EOS on incomplete Python syntax and picks 2nd-best token.
+        lg_eos = torch.tensor([[[0.0, 0.0, 0.0, 0.0, 5.0], [10.0, 0.0, 0.0, 0.0, 8.0]]])
+        toks_eos = torch.tensor([[4, 0]])
+        guarded = guard_eos_with_ast(lg_eos, toks_eos, eos_id=0, decode_fn=lambda ids: "def f(")
+        self.assertEqual(int(guarded[0, 1].item()), 4)
+
+        # 3. Guard B: AST repair safety on ALL 164 HumanEval-TH reference solutions (0 modified!).
+        with open("eval_data/humaneval_th/humaneval_th.jsonl", encoding="utf-8") as fh:
+            he_rows = [json.loads(l) for l in fh if l.strip()]
+        modified = []
+        for r in he_rows:
+            ref_code = r["prompt"] + r["canonical_solution"]
+            repaired, fixes = repair_python_identifiers(ref_code, prompt=r["prompt"], entry_point=r["entry_point"])
+            if repaired != ref_code or fixes:
+                modified.append((r["id"], fixes))
+        self.assertEqual(modified, [], f"Guard B modified valid HumanEval-TH refs: {modified[:5]}")
+
+        # Guard B recovers single-def wrong entry_point and 1-to-1 undefined/unused local rename.
+        bad_code = "def wrong_name(xs):\n    totl = 0\n    for x in xs:\n        total += x\n    return total\n"
+        fixed_code, fixes = repair_python_identifiers(bad_code, entry_point="sum_list")
+        self.assertIn("def sum_list(xs):", fixed_code)
+        self.assertIn("total = 0", fixed_code)
+        self.assertTrue(any("rename_def" in f for f in fixes))
+        self.assertTrue(any("rename_var" in f for f in fixes))
+
+        # 4. rerank@8 picks the candidate passing prompt >>> doctests (no hidden tests).
+        prompt = 'def double(x):\n    """\n    >>> double(2)\n    4\n    >>> double(5)\n    10\n    """\n'
+        cands = [
+            "def double(x): return x +",            # syntax error
+            "def dbl(x): return x * 2",             # wrong entry_point
+            "def double(x): return x + 1",          # parses + entry_point, fails doctests
+            "def double(x): return x * 2",          # passes all doctests
+        ]
+        self.assertEqual(len(extract_prompt_doctests(prompt)), 2)
+        idx, best, meta = rerank_code_candidates(cands, prompt=prompt, entry_point="double", logprobs=[-1.0, -0.5, -0.1, -2.0])
+        self.assertEqual(idx, 3)
+        self.assertEqual(best, cands[3])
+        self.assertEqual(meta["doctests"], (2, 2))
+
     def test_prompt_copy_refiner_principled_upgrade(self):
         from types import SimpleNamespace
         from models.refiner import CausalTokenRefiner, build_ascii_ident_token_mask

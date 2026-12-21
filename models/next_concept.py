@@ -562,7 +562,7 @@ class NextConceptTransformer(Transformer):
         return embedding
 
     def _sample_level_raw(self, logits, temperature, top_k, top_p):
-        if temperature == 0:
+        if temperature <= 0:
             return logits.argmax(dim=-1)
         logits_flat = logits.reshape(-1, logits.shape[-1]) / temperature
         if top_k > 0:
@@ -614,6 +614,13 @@ class NextConceptTransformer(Transformer):
             raise ValueError("soft_temperature must be finite and greater than zero")
         if soft_entropy_threshold < 0.0 or soft_entropy_threshold > 1.0:
             raise ValueError("soft_entropy_threshold must be in [0, 1]")
+
+        if isinstance(temperature, (list, tuple)):
+            if len(temperature) != len(self.levels):
+                raise ValueError(f"per-level temperature list length {len(temperature)} != num levels {len(self.levels)}")
+            level_temps = [float(t) for t in temperature]
+        else:
+            level_temps = [float(temperature)] * len(self.levels)
 
         dev = prefix_tokens.device
 
@@ -714,7 +721,7 @@ class NextConceptTransformer(Transformer):
                         logits = self.lm_heads[0](self.transformer.ln_f(h)[:, P:, :])
                     codes.append(self._sample_level(
                         logits[:, t:t + 1, :],
-                        temperature, top_k, top_p))
+                        level_temps[0], top_k, top_p))
                     if soft_decisions:
                         soft_codes.append(self._soft_code_embedding(
                             logits[:, t:t + 1, :], 0, soft_temperature,
@@ -740,7 +747,7 @@ class NextConceptTransformer(Transformer):
                 h = self.transformer.ln_f(h)
                 if self._cfg is not None: self._cfg["level"] = 0
                 logits = self.lm_heads[0](h[:, P:, :])
-                idx = self._sample_level(logits, temperature, top_k, top_p)
+                idx = self._sample_level(logits, level_temps[0], top_k, top_p)
                 if soft_decisions:
                     soft_embedding = self._soft_code_embedding(
                         logits, 0, soft_temperature,
@@ -761,7 +768,7 @@ class NextConceptTransformer(Transformer):
             h = self.transformer.ln_f(h)
             l0_logits = self.lm_head_l0(self._level0_slice(h, _pm if self.prefix_pad_id is not None else None))
             if self._cfg is not None: self._cfg["level"] = 0
-            idx = self._sample_level(l0_logits, temperature, top_k, top_p)
+            idx = self._sample_level(l0_logits, level_temps[0], top_k, top_p)
             if soft_decisions:
                 soft_embedding = self._soft_code_embedding(
                     l0_logits, 0, soft_temperature,
@@ -805,10 +812,10 @@ class NextConceptTransformer(Transformer):
                 if _pbias is not None:
                     lvl_mask = lvl_mask + F.pad(_pbias, (0, L_cur))
                 logits = self._kv_level(x, prefix_kv, lvl_mask, rope_k, _hi)
-                idx_next = self._sample_level(logits, temperature, top_k, top_p)
+                idx_next = self._sample_level(logits, level_temps[level_idx + 1], top_k, top_p)
             else:
                 logits = self._decode_level_logits(x, prefix_emb, level_idx, _pbias, hidx=_hi)
-                idx_next = self._sample_level(logits, temperature, top_k, top_p)
+                idx_next = self._sample_level(logits, level_temps[level_idx + 1], top_k, top_p)
             if soft_decisions:
                 soft_embedding = self._soft_code_embedding(
                     logits, level_idx + 1, soft_temperature,
