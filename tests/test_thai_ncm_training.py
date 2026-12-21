@@ -862,6 +862,96 @@ class TestThaiNCMTraining(unittest.TestCase):
         safe_out = ref.refine_parallel(dec_h, base_logits, wte, out_head, base_tokens=prev_ids, prefix_ids=pfx, prefix_pad_mask=all_pad_pm)
         self.assertTrue(torch.isfinite(safe_out).all())
 
+    def test_prompt_copy_refiner_principled_upgrade(self):
+        from types import SimpleNamespace
+        from models.refiner import CausalTokenRefiner, build_ascii_ident_token_mask
+        from scripts.train_token_refiner import corrupt_latent, compute_refiner_copy_loss
+
+        # 1. build_ascii_ident_token_mask accepts ASCII identifiers, rejects punctuation/Thai/special tags.
+        fake_tok = SimpleNamespace(
+            vocab={
+                0: b"<|endoftext|>",
+                1: b"<|pad|>",
+                2: b"<|think|>",
+                3: b" foo",
+                4: b"is_even",
+                5: b" _tmp2",
+                6: b"(",
+                7: b"==",
+                8: "สวัสดี".encode("utf-8"),
+                9: b"123",
+                10: b"bar",
+            },
+            special_token_ids={"eos_token": 0, "pad_token": 1, "think_start": 2},
+        )
+        imask = build_ascii_ident_token_mask(fake_tok, vocab_size=16)
+        self.assertEqual(imask.dtype, torch.bool)
+        self.assertEqual(imask.shape, (16,))
+        for idx in (3, 4, 5, 10):
+            self.assertTrue(bool(imask[idx].item()), f"expected id {idx} to be ascii_ident")
+        for idx in (0, 1, 2, 6, 7, 8, 9, 11):
+            self.assertFalse(bool(imask[idx].item()), f"expected id {idx} to be excluded from ascii_ident")
+
+        # 2. corrupt_latent preserves shape/finiteness and perturbs values when enabled.
+        torch.manual_seed(0)
+        z = torch.randn(2, 6, 8)
+        self.assertTrue(torch.equal(corrupt_latent(z, noise_std=0.0, swap_prob=0.0), z))
+        zn = corrupt_latent(z, noise_std=0.2, swap_prob=0.3)
+        self.assertEqual(zn.shape, z.shape)
+        self.assertTrue(torch.isfinite(zn).all())
+        self.assertGreater((zn - z).abs().max().item(), 1e-3)
+
+        # 3. ident_token_mask blocks non-ident prefix tokens; conf_threshold preserves confident base logits.
+        V, D, T = 16, 8, 4
+        wte = torch.nn.Embedding(V, D)
+        out_head = torch.nn.Linear(D, V, bias=False)
+        ref = CausalTokenRefiner(
+            hidden_dim=D, d_model=8, n_layer=1, n_head=2,
+            context_length=8, dropout=0.0, use_prefix_copy=True, prefix_context_length=8,
+        )
+        dec_h = torch.randn(2, T, D)
+        base_logits = torch.full((2, T, V), -4.0)
+        base_logits[:, :, 0] = 4.0  # confident on pos 0..T-1 (prob ~0.995)
+        base_logits[:, 1, :] = 0.0  # uncertain on pos 1 (prob = 1/V)
+        prev_ids = base_logits.argmax(dim=-1)
+        # Row 0 has only non-ident tokens (6='(', 8='สวัสดี', 2='<|think|>') -> ptr_valid must be all False!
+        # Row 1 has both non-ident (6) and ident (3, 10).
+        pfx = torch.tensor([[6, 8, 2, 1], [6, 3, 10, 1]], dtype=torch.long)
+        pm = pfx == 1
+        out_gated, aux = ref(
+            dec_h, base_logits, prev_ids, wte, out_head,
+            prefix_ids=pfx, prefix_pad_mask=pm,
+            ident_token_mask=imask, return_aux=True, conf_threshold=0.8,
+        )
+        self.assertIsNotNone(aux)
+        self.assertTrue(torch.isfinite(out_gated).all())
+        self.assertFalse(aux["ptr_valid"][0].any())
+        self.assertTrue(torch.equal(aux["ptr_valid"][1], torch.tensor([False, True, True, False])))
+        self.assertTrue(torch.equal(aux["p_copy"][0], torch.zeros_like(aux["p_copy"][0])))
+        # Confident positions (0, 2, 3) must equal raw base_logits verbatim.
+        for pos in (0, 2, 3):
+            self.assertTrue(torch.equal(out_gated[:, pos, :], base_logits[:, pos, :]))
+
+        # 4. 3-part principled loss produces finite scalar and gradients on copy/pointer/gate projections.
+        gold = torch.tensor([[0, 3, 0, 0], [0, 10, 0, 0]], dtype=torch.long)
+        ce_w = torch.ones(V)
+        out_train, aux_train = ref(
+            dec_h, base_logits, prev_ids, wte, out_head,
+            prefix_ids=pfx, prefix_pad_mask=pm,
+            ident_token_mask=imask, return_aux=True, conf_threshold=0.0,
+        )
+        loss = compute_refiner_copy_loss(
+            out_train, base_logits, gold, aux_train, ce_w,
+            pad_id=1, err_ce_weight=4.0, keep_kl_weight=2.0, copy_loss_weight=1.0,
+        )
+        self.assertTrue(torch.isfinite(loss).all())
+        ref.zero_grad()
+        loss.backward()
+        for name in ("ptr_q", "ptr_k", "copy_gate_proj"):
+            proj = getattr(ref, name)
+            self.assertIsNotNone(proj.weight.grad, f"missing grad on {name}")
+            self.assertGreater(proj.weight.grad.abs().sum().item(), 0.0, f"zero grad on {name}")
+
     def test_two_stage_think_as_prefix_zero_leakage_and_helpers(self):
         import json, pickle, subprocess, sys, tempfile
         from pathlib import Path

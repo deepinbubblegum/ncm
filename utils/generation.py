@@ -173,16 +173,21 @@ class Generator:
                 options.compile = False
         self.pick_tokens = picker if exempt_mask is not None else fuse_token_picker(picker, frequency, deficit, adjacency, self.allowance)
         self.refiner = None
+        self.refiner_ident_mask = None
+        self.refiner_conf_threshold = float(settings.get('refiner_conf_threshold', 0.0) or 0.0)
         self.refiner_mode = str(settings.get('refiner_mode', 'parallel'))
         ref_spec = settings.get('refiner_checkpoint')
         if ref_spec:
-            from models.refiner import CausalTokenRefiner
+            from models.refiner import CausalTokenRefiner, build_ascii_ident_token_mask
             ref_path = self.checkpoint_dir / str(ref_spec) if not Path(str(ref_spec)).is_absolute() else Path(str(ref_spec))
             rckpt = torch.load(ref_path, map_location='cpu', weights_only=False)
             rcfg = rckpt['refiner_config']
             self.refiner = CausalTokenRefiner(**rcfg).to(self.device).eval()
             self.refiner.load_state_dict(strip_orig_mod_prefix(rckpt['model']), strict=True)
-            print(f"loaded CausalTokenRefiner from {ref_path} (mode={self.refiner_mode}, gate={float(self.refiner.gate.item()):.4f})")
+            if getattr(self.refiner, 'use_prefix_copy', False):
+                in_vocab = int(config.tokenizer.vqvae.in_vocab_size)
+                self.refiner_ident_mask = build_ascii_ident_token_mask(self.tokenizer.pre_tokenizer, in_vocab, device=self.device)
+            print(f"loaded CausalTokenRefiner from {ref_path} (mode={self.refiner_mode}, prefix_copy={self.refiner.use_prefix_copy}, gate={float(self.refiner.gate.item()):.4f})")
         use_graphs = bool(getattr(options, "cuda_graphs", False)) and is_cuda and compiled and (self.refiner is None)
         if bool(getattr(options, "cuda_graphs", False)) and is_cuda and not compiled:
             print("warning: disabling CUDA graphs because compile is disabled/unavailable")
@@ -205,12 +210,14 @@ class Generator:
                     tokens = self.refiner.refine_causal(
                         dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer,
                         prefix_ids=prefix, prefix_pad_mask=pfx_pad,
+                        ident_token_mask=self.refiner_ident_mask, conf_threshold=self.refiner_conf_threshold,
                     )
                 else:
                     base_tok = self.pick_tokens(base_logits)
                     ref_logits = self.refiner.refine_parallel(
                         dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer,
                         base_tokens=base_tok, prefix_ids=prefix, prefix_pad_mask=pfx_pad,
+                        ident_token_mask=self.refiner_ident_mask, conf_threshold=self.refiner_conf_threshold,
                     )
                     tokens = self.pick_tokens(ref_logits)
             else:

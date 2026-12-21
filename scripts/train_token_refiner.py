@@ -28,8 +28,9 @@ import torch
 import torch.nn.functional as F
 from omegaconf import OmegaConf
 
-from models.refiner import CausalTokenRefiner
+from models.refiner import CausalTokenRefiner, build_ascii_ident_token_mask
 from models.vqvae import VQVAE
+from scripts.eval_thai_code import _load_bpe_from_dir
 from utils.train_utils import (
     cosine_lr,
     get_autocast,
@@ -133,6 +134,78 @@ def evaluate_refiner(
     }
 
 
+def corrupt_latent(
+    z_q: torch.Tensor,
+    *,
+    noise_std: float = 0.0,
+    swap_prob: float = 0.0,
+) -> torch.Tensor:
+    """Perturb quantized latent states before the decoder so errors appear in BOTH dec_hidden and logits."""
+    out = z_q
+    if noise_std > 0.0:
+        scale = z_q.detach().float().std().clamp_min(1e-4).to(z_q.dtype)
+        out = out + torch.randn_like(out) * (float(noise_std) * scale)
+    if swap_prob > 0.0 and z_q.size(1) > 1:
+        B, T, _ = z_q.shape
+        mask = torch.rand((B, T, 1), device=z_q.device) < float(swap_prob)
+        rand_pos = torch.randint(0, T, (B, T), device=z_q.device)
+        gathered = out.gather(1, rand_pos.unsqueeze(-1).expand(-1, -1, out.size(-1)))
+        out = torch.where(mask, gathered, out)
+    return out
+
+
+def compute_refiner_copy_loss(
+    refined_logits: torch.Tensor,
+    base_logits: torch.Tensor,
+    target_x: torch.Tensor,
+    aux: dict | None,
+    ce_weight: torch.Tensor,
+    *,
+    pad_id: int = 1,
+    err_ce_weight: float = 4.0,
+    keep_kl_weight: float = 2.0,
+    copy_loss_weight: float = 1.0,
+) -> torch.Tensor:
+    """3-part loss: upweighted fix CE on base errors, KL preservation on base-correct tokens, and pointer/copy supervision."""
+    B, T, V = refined_logits.shape
+    base_pred = base_logits.argmax(dim=-1)
+    is_err = (base_pred != target_x)
+    active = (target_x != int(pad_id))
+
+    tok_ce = F.cross_entropy(refined_logits.reshape(-1, V), target_x.reshape(-1), weight=ce_weight, reduction="none").reshape(B, T)
+    pos_w = torch.where(is_err, float(err_ce_weight), 1.0)
+    loss = (tok_ce * pos_w).mean()
+
+    if keep_kl_weight > 0.0:
+        keep_mask = active & (~is_err)
+        if keep_mask.any():
+            base_p = F.softmax(base_logits.detach().float(), dim=-1)
+            ref_lp = F.log_softmax(refined_logits.float(), dim=-1)
+            kl = (base_p * (base_p.clamp_min(1e-12).log() - ref_lp)).sum(dim=-1)
+            loss = loss + float(keep_kl_weight) * (kl * keep_mask.float()).sum() / keep_mask.float().sum().clamp_min(1.0)
+
+    if copy_loss_weight > 0.0 and aux is not None:
+        p_ids = aux["p_ids"]        # [B, P]
+        ptr_valid = aux["ptr_valid"] # [B, P] bool (non-pad ascii_ident)
+        attn_probs = aux["attn_probs"]  # [B, T, P]
+        p_copy = aux["p_copy"].squeeze(-1)  # [B, T]
+
+        match = (target_x.unsqueeze(-1) == p_ids.unsqueeze(1)) & ptr_valid.unsqueeze(1)  # [B, T, P]
+        can_copy = active & match.any(dim=-1)
+        copy_target = (can_copy & is_err).float()
+        p_c = p_copy.float().clamp(1e-6, 1.0 - 1e-6)
+        ct = copy_target.float()
+        bce = -(ct * p_c.log() + (1.0 - ct) * (1.0 - p_c).log())
+        bce_loss = (bce * active.float()).sum() / active.float().sum().clamp_min(1.0)
+
+        ptr_loss = refined_logits.new_zeros((), dtype=torch.float32)
+        if can_copy.any():
+            hit_prob = (attn_probs * match.float()).sum(dim=-1)
+            ptr_loss = (-hit_prob.clamp_min(1e-8).log() * can_copy.float()).sum() / can_copy.float().sum().clamp_min(1.0)
+        loss = loss + float(copy_loss_weight) * (bce_loss + ptr_loss)
+    return loss
+
+
 @torch.no_grad()
 def evaluate_refiner_copy_pairs(
     vqvae: VQVAE,
@@ -145,14 +218,16 @@ def evaluate_refiner_copy_pairs(
     max_samples: int = 64,
     amp: bool = True,
     amp_dtype: str = "bf16",
+    ident_token_mask: torch.Tensor | None = None,
+    conf_threshold: float = 0.0,
 ) -> dict:
-    """Measure copy-head recovery on conditional `(prefix_ids, target_ids)` validation pairs."""
+    """Measure copy-head recovery plus help/harm counts on conditional validation pairs."""
     refiner.eval()
     p_all = val_pairs["prefix_ids"]
     t_all = val_pairs["target_ids"]
     m_all = val_pairs.get("prefix_pad_mask")
     n = min(len(t_all), max_samples)
-    base_ce_sum = ref_ce_sum = n_toks = copy_err_tot = copy_err_fixed = 0
+    base_ce_sum = ref_ce_sum = n_toks = copy_err_tot = copy_err_fixed = help_cnt = harm_cnt = 0
     for start in range(0, n, batch_size):
         p = p_all[start : start + batch_size].to(device=device, dtype=torch.long)
         x = t_all[start : start + batch_size].to(device=device, dtype=torch.long)
@@ -166,6 +241,7 @@ def evaluate_refiner_copy_pairs(
             ref_logits = refiner.refine_parallel(
                 dec_h, base_logits, vqvae.encoder.wte, vqvae.decoder.output_layer,
                 base_tokens=base_pred, prefix_ids=p, prefix_pad_mask=pm,
+                ident_token_mask=ident_token_mask, conf_threshold=conf_threshold,
             )
             ref_pred = ref_logits.argmax(dim=-1)
             active = x != pad_id
@@ -174,7 +250,8 @@ def evaluate_refiner_copy_pairs(
         base_ce_sum += float((base_ce * active).sum().item())
         ref_ce_sum += float((ref_ce * active).sum().item())
         n_toks += int(active.sum().item())
-        # Count active wrong tokens whose gold ID literally appears in the non-pad prefix.
+        help_cnt += int((active & (base_pred != x) & (ref_pred == x)).sum().item())
+        harm_cnt += int((active & (base_pred == x) & (ref_pred != x)).sum().item())
         in_pfx = (x.unsqueeze(-1) == p.masked_fill(pm, -1).unsqueeze(1)).any(dim=-1)
         copy_err = active & (base_pred != x) & in_pfx
         copy_err_tot += int(copy_err.sum().item())
@@ -185,6 +262,9 @@ def evaluate_refiner_copy_pairs(
         "pair_ref_ce": round(ref_ce_sum / max(n_toks, 1), 4),
         "copy_err_count": copy_err_tot,
         "copy_err_fixed": copy_err_fixed,
+        "help": help_cnt,
+        "harm": harm_cnt,
+        "net": help_cnt - harm_cnt,
     }
 
 
@@ -201,6 +281,12 @@ def main():
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--use-prefix-copy", action="store_true", help="Enable prompt cross-attention + pointer-generator copy gate")
     ap.add_argument("--prefix-context-length", type=int, default=256)
+    ap.add_argument("--latent-noise-std", type=float, default=0.15, help="Latent Gaussian noise scale (relative to latent std) for prefix-copy training")
+    ap.add_argument("--latent-swap-prob", type=float, default=0.08, help="Latent position swap prob simulating real VQ code swaps")
+    ap.add_argument("--err-ce-weight", type=float, default=4.0)
+    ap.add_argument("--keep-kl-weight", type=float, default=2.0)
+    ap.add_argument("--copy-loss-weight", type=float, default=1.0)
+    ap.add_argument("--conf-threshold", type=float, default=0.0, help="Optional inference confidence gate (keep base when max_prob >= tau)")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--steps", type=int, default=1000)
@@ -254,6 +340,11 @@ def main():
     data_dir = resolve_path(root, args.data_dir)
     train_bin = load_bin(data_dir / "train.bin", "uint16", device=device)
     val_bin = load_bin(data_dir / "val.bin", "uint16", device=device)
+    ident_token_mask = None
+    if args.use_prefix_copy and (data_dir / f"bpe_vocab_{vocab_size}.pickle").is_file():
+        pre_tok = _load_bpe_from_dir(data_dir, vocab_size)
+        ident_token_mask = build_ascii_ident_token_mask(pre_tok, vocab_size, device=device)
+        print(f"ASCII identifier pointer mask: {int(ident_token_mask.sum().item())}/{vocab_size} eligible tokens")
     sft_pairs = None
     sft_targets = None
     val_pairs = None
@@ -279,7 +370,10 @@ def main():
 
     before = evaluate_refiner(vqvae, refiner, val_bin, ctx_len, device, amp=args.amp, amp_dtype=args.amp_dtype)
     if args.use_prefix_copy and val_pairs is not None:
-        before.update(evaluate_refiner_copy_pairs(vqvae, refiner, val_pairs, device, pad_id=args.pad_id, amp=args.amp, amp_dtype=args.amp_dtype))
+        before.update(evaluate_refiner_copy_pairs(
+            vqvae, refiner, val_pairs, device, pad_id=args.pad_id, amp=args.amp, amp_dtype=args.amp_dtype,
+            ident_token_mask=ident_token_mask, conf_threshold=args.conf_threshold,
+        ))
     print(f"BEFORE refiner: {before}")
     best_ce = before["pair_ref_ce"] if (args.use_prefix_copy and "pair_ref_ce" in before) else before["ref_ce"]
     out_path = resolve_path(root, args.out_ckpt)
@@ -307,15 +401,24 @@ def main():
                 with torch.no_grad():
                     z = vqvae._encode_pre_quant(x)
                     z_q, *_ = vqvae.vq(z)
-                    dec_h = vqvae.decoder.forward_hidden(z_q)
+                    # Corrupt in latent space so errors appear in BOTH dec_hidden and base_logits simultaneously.
+                    z_noisy = corrupt_latent(z_q, noise_std=args.latent_noise_std, swap_prob=args.latent_swap_prob)
+                    dec_h = vqvae.decoder.forward_hidden(z_noisy)
                     base_logits = vqvae.decoder.output_layer(dec_h)
-                prev_noisy = corrupt_prev_tokens(x, vocab_size, p_dup=args.p_dup, p_rand=args.p_rand)
+                    prev_ids = base_logits.argmax(dim=-1)
                 with get_autocast(device, args.amp, args.amp_dtype):
-                    refined = refiner(
-                        dec_h, base_logits, prev_noisy, vqvae.encoder.wte, vqvae.decoder.output_layer,
+                    refined, aux = refiner(
+                        dec_h, base_logits, prev_ids, vqvae.encoder.wte, vqvae.decoder.output_layer,
                         has_bos=False, prefix_ids=pfx, prefix_pad_mask=pfx_pm,
+                        ident_token_mask=ident_token_mask, return_aux=True,
                     )
-                    loss = F.cross_entropy(refined.reshape(-1, vocab_size), x.reshape(-1), weight=ce_weight) / args.grad_accum
+                    loss = compute_refiner_copy_loss(
+                        refined, base_logits, x, aux, ce_weight,
+                        pad_id=args.pad_id,
+                        err_ce_weight=args.err_ce_weight,
+                        keep_kl_weight=args.keep_kl_weight,
+                        copy_loss_weight=args.copy_loss_weight,
+                    ) / args.grad_accum
                 loss.backward()
                 running += float(loss.item())
                 continue
@@ -348,7 +451,10 @@ def main():
         if (step + 1) % args.eval_every == 0 or step + 1 == args.steps:
             rep = evaluate_refiner(vqvae, refiner, val_bin, ctx_len, device, amp=args.amp, amp_dtype=args.amp_dtype)
             if args.use_prefix_copy and val_pairs is not None:
-                rep.update(evaluate_refiner_copy_pairs(vqvae, refiner, val_pairs, device, pad_id=args.pad_id, amp=args.amp, amp_dtype=args.amp_dtype))
+                rep.update(evaluate_refiner_copy_pairs(
+                    vqvae, refiner, val_pairs, device, pad_id=args.pad_id, amp=args.amp, amp_dtype=args.amp_dtype,
+                    ident_token_mask=ident_token_mask, conf_threshold=args.conf_threshold,
+                ))
             metric_key = "pair_ref_ce" if (args.use_prefix_copy and "pair_ref_ce" in rep) else "ref_ce"
             mark = ""
             if rep[metric_key] < best_ce:
@@ -356,7 +462,12 @@ def main():
                 best_rep = {"step": step + 1, **rep}
                 save_checkpoint(out_path, refiner, optimizer=None, step=step, extra={"refiner_config": refiner.get_config(), "eval": best_rep})
                 mark = " *NEW BEST*"
-            copy_msg = f" copy_fixed={rep['copy_err_fixed']}/{rep['copy_err_count']} pair_ce={rep['pair_base_ce']:.4f}->{rep['pair_ref_ce']:.4f}" if "pair_ref_ce" in rep else ""
+            copy_msg = (
+                f" copy_fixed={rep['copy_err_fixed']}/{rep['copy_err_count']} "
+                f"help={rep['help']} harm={rep['harm']} net={rep['net']} "
+                f"pair_ce={rep['pair_base_ce']:.4f}->{rep['pair_ref_ce']:.4f}"
+                if "pair_ref_ce" in rep else ""
+            )
             print(f"  eval step {step+1}: base_ce={rep['base_ce']:.4f}->ref_ce={rep['ref_ce']:.4f} acc={rep['base_acc']:.4f}->{rep['ref_acc']:.4f} dup_fixed={rep['dup_err_fixed']}/{rep['dup_err_count']}{copy_msg} gate={rep['gate']:.4f}{mark}")
             history.append({"step": step + 1, **rep})
 

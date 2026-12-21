@@ -11,11 +11,40 @@ Total new parameters (~1.8M for d_model=256, n_layer=2) and starts at EXACT iden
 
 from __future__ import annotations
 
+import re
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from models.common import Block, LayerNorm
+
+_IDENT_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def build_ascii_ident_token_mask(
+    pre_tokenizer,
+    vocab_size: int,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Return bool [vocab_size] mask marking non-special ASCII identifier tokens."""
+    vocab = getattr(pre_tokenizer, "vocab", None)
+    special_ids = set(int(v) for v in (getattr(pre_tokenizer, "special_token_ids", None) or {}).values())
+    mask = torch.zeros(int(vocab_size), dtype=torch.bool, device=device)
+    if not isinstance(vocab, dict):
+        return mask
+    for tid, raw in vocab.items():
+        ti = int(tid)
+        if not (0 <= ti < int(vocab_size)) or ti in special_ids:
+            continue
+        try:
+            s = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        except Exception:
+            continue
+        st = s.strip()
+        if st and _IDENT_TOKEN_RE.match(st):
+            mask[ti] = True
+    return mask
 
 
 class CausalTokenRefiner(nn.Module):
@@ -108,10 +137,14 @@ class CausalTokenRefiner(nn.Module):
         prefix_ids: torch.Tensor | None,
         wte: nn.Embedding,
         prefix_pad_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        ident_token_mask: torch.Tensor | None = None,
+        return_aux: bool = False,
+        conf_threshold: float = 0.0,
+    ):
         if not self.use_prefix_copy or prefix_ids is None:
             delta_h = self.out_proj(self.ln_f(x)) * self.gate
-            return gen_logits + output_layer(delta_h)
+            out = gen_logits + output_layer(delta_h)
+            return (out, None) if return_aux else out
 
         B, T, D = x.shape
         p_h, pad_mask = self._encode_prefix(prefix_ids, wte, prefix_pad_mask)
@@ -137,23 +170,40 @@ class CausalTokenRefiner(nn.Module):
         delta_h = self.out_proj(xf) * self.gate
         vocab_logits = gen_logits + output_layer(delta_h)
 
-        # Pointer-generator copy distribution scattered directly into BPE vocab space.
+        # Restrict pointer-generator copies to non-pad ASCII identifier tokens when mask is provided.
+        if ident_token_mask is not None:
+            im = ident_token_mask.to(device=p_ids.device, dtype=torch.bool)
+            ptr_invalid = pad_mask | (~im[p_ids.clamp(0, im.numel() - 1)])
+        else:
+            ptr_invalid = pad_mask
+        all_invalid = ptr_invalid.all(dim=-1, keepdim=True)
+        safe_ptr_invalid = ptr_invalid & (~all_invalid)
+
         pq = self.ptr_q(xf).float()
         pk = self.ptr_k(p_h).float()
         ptr_logits = torch.bmm(pq, pk.transpose(1, 2)) * (D ** -0.5)
-        ptr_logits = ptr_logits.masked_fill(safe_pad.unsqueeze(1), float("-inf"))
+        ptr_logits = ptr_logits.masked_fill(safe_ptr_invalid.unsqueeze(1), float("-inf"))
         attn_probs = F.softmax(ptr_logits, dim=-1)
-        attn_probs = attn_probs.masked_fill(all_pad.unsqueeze(1), 0.0)
+        attn_probs = attn_probs.masked_fill(all_invalid.unsqueeze(1), 0.0)
 
         V = vocab_logits.size(-1)
         copy_dist = vocab_logits.new_zeros((B, T, V), dtype=torch.float32)
         copy_dist.scatter_add_(2, p_ids.unsqueeze(1).expand(B, T, P), attn_probs)
 
         p_copy = torch.sigmoid(self.copy_gate_proj(xf).float())
-        p_copy = p_copy.masked_fill(all_pad.unsqueeze(1), 0.0)
+        p_copy = p_copy.masked_fill(all_invalid.unsqueeze(1), 0.0)
         base_probs = F.softmax(vocab_logits.float(), dim=-1)
         mixed = (1.0 - p_copy) * base_probs + p_copy * copy_dist
-        return mixed.clamp_min(1e-12).log().to(vocab_logits.dtype)
+        out = mixed.clamp_min(1e-12).log().to(vocab_logits.dtype)
+
+        if conf_threshold and float(conf_threshold) > 0.0:
+            raw_base_max = F.softmax(gen_logits.float(), dim=-1).amax(dim=-1, keepdim=True)
+            keep_base = raw_base_max >= float(conf_threshold)
+            out = torch.where(keep_base, gen_logits, out)
+
+        if return_aux:
+            return out, {"p_copy": p_copy, "attn_probs": attn_probs, "p_ids": p_ids, "ptr_valid": ~ptr_invalid}
+        return out
 
     def _causal_hidden(self, dec_hidden: torch.Tensor, prev_tok_emb: torch.Tensor) -> torch.Tensor:
         """Compute causal residual hidden states [B, T, d_model]."""
@@ -177,7 +227,10 @@ class CausalTokenRefiner(nn.Module):
         has_bos: bool = False,
         prefix_ids: torch.Tensor | None = None,
         prefix_pad_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        ident_token_mask: torch.Tensor | None = None,
+        return_aux: bool = False,
+        conf_threshold: float = 0.0,
+    ):
         """Teacher-forced forward pass returning refined logits [B, T, V].
 
         If `has_bos=False`, `prev_ids` is expected to be the unshifted sequence `[t_0, t_1, ..., t_{T-1}]`
@@ -202,7 +255,10 @@ class CausalTokenRefiner(nn.Module):
             mask = self.causal_mask[:, :, :1, :1].to(device=dec_hidden.device)
             for blk in self.blocks:
                 x = blk(x, attn_mask=mask)
-        return self._apply_prefix_copy(x, base_logits, output_layer, prefix_ids, wte, prefix_pad_mask)
+        return self._apply_prefix_copy(
+            x, base_logits, output_layer, prefix_ids, wte, prefix_pad_mask,
+            ident_token_mask=ident_token_mask, return_aux=return_aux, conf_threshold=conf_threshold,
+        )
 
     @torch.inference_mode()
     def refine_parallel(
@@ -215,12 +271,15 @@ class CausalTokenRefiner(nn.Module):
         base_tokens: torch.Tensor | None = None,
         prefix_ids: torch.Tensor | None = None,
         prefix_pad_mask: torch.Tensor | None = None,
+        ident_token_mask: torch.Tensor | None = None,
+        conf_threshold: float = 0.0,
     ) -> torch.Tensor:
         """One-pass parallel refinement conditioned on base_logits argmax (fast: ~1-2 ms)."""
         toks = base_logits.argmax(dim=-1) if base_tokens is None else base_tokens
         return self.forward(
             dec_hidden, base_logits, toks, wte, output_layer,
             has_bos=False, prefix_ids=prefix_ids, prefix_pad_mask=prefix_pad_mask,
+            ident_token_mask=ident_token_mask, conf_threshold=conf_threshold,
         )
 
     @torch.inference_mode()
@@ -235,6 +294,8 @@ class CausalTokenRefiner(nn.Module):
         top_k: int = 0,
         prefix_ids: torch.Tensor | None = None,
         prefix_pad_mask: torch.Tensor | None = None,
+        ident_token_mask: torch.Tensor | None = None,
+        conf_threshold: float = 0.0,
     ) -> torch.Tensor:
         """Sequential causal refinement so each token sees the ACTUAL refined predecessor."""
         B, T, _ = dec_hidden.shape
@@ -252,7 +313,8 @@ class CausalTokenRefiner(nn.Module):
             for blk in self.blocks:
                 x = blk(x, attn_mask=mask)
             step_logits = self._apply_prefix_copy(
-                x[:, -1:, :], base_logits[:, t : t + 1, :], output_layer, prefix_ids, wte, prefix_pad_mask
+                x[:, -1:, :], base_logits[:, t : t + 1, :], output_layer, prefix_ids, wte, prefix_pad_mask,
+                ident_token_mask=ident_token_mask, conf_threshold=conf_threshold,
             ).squeeze(1)
             if temperature and temperature > 0.0:
                 sl = step_logits.float() / float(temperature)
