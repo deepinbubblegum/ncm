@@ -21,9 +21,12 @@ class RMSNorm(nn.Module):
 
     def forward(self, x):
         orig_dtype = x.dtype
+        if hasattr(F, "rms_norm"):
+            w = self.weight if self.weight.dtype == orig_dtype else self.weight.to(orig_dtype)
+            return F.rms_norm(x, self.weight.shape, w, self.eps)
         x_f = x.float()
         rms = x_f.pow(2).mean(dim=-1, keepdim=True).add_(self.eps).rsqrt_()
-        return (x_f * rms).to(orig_dtype) * self.weight
+        return (x_f * rms * self.weight.float()).to(orig_dtype)
 
 
 class SelfAttention(nn.Module):

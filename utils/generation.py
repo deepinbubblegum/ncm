@@ -98,6 +98,9 @@ class Generator:
         self.initial_probabilities = l0_t.float() if l0_t is not None else None
         self.eos = self.tokenizer.pre_tokenizer.eos_token_id
         self.pad = self.tokenizer.pre_tokenizer.pad_token_id
+        st = getattr(self.tokenizer.pre_tokenizer, 'special_tokens', {}) or {}
+        has_think_tags = any(k in st for k in ('think_start', 'think_end', 'answer_start', 'answer_end'))
+        self.preserve_special_tags = bool(settings.get('preserve_special_tags', has_think_tags))
         # Existing evaluation configs retain their FLM compatibility default.
         self.cut_at_eos = bool(settings.get('cut_at_eos',
             OmegaConf.select(config, 'eval.metric') != 'genppl_flm'))
@@ -160,8 +163,9 @@ class Generator:
         cut = self.cut_at_eos if cut_at_eos is None else cut_at_eos
         if cut and self.eos in ids:
             ids = ids[:ids.index(self.eos)]
+        cleaned = [token for token in ids if token not in (self.eos, self.pad)]
         return self.tokenizer.pre_tokenizer.decode(
-            [token for token in ids if token not in (self.eos, self.pad)], skip_special_tokens=True)
+            cleaned, skip_special_tokens=not self.preserve_special_tags)
 
     @torch.inference_mode()
     def decode_trajectory(self, latents, final_tokens):

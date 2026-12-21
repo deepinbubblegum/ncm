@@ -376,10 +376,10 @@ class TestThaiNCMTraining(unittest.TestCase):
 
     def test_rmsnorm_preserves_bf16_and_block_diag_matches_dense(self):
         from models.common import RMSNorm
-        norm = RMSNorm(16)
+        from models.vae import RMSNorm as VaeRMSNorm
         xb = torch.randn(2, 4, 16, dtype=torch.bfloat16)
-        yb = norm(xb)
-        self.assertEqual(yb.dtype, torch.bfloat16)
+        self.assertEqual(RMSNorm(16)(xb).dtype, torch.bfloat16)
+        self.assertEqual(VaeRMSNorm(16)(xb).dtype, torch.bfloat16)
 
         for query_l0, l0_ar, p_len, with_pad in (
             (False, False, 1, False),
@@ -441,6 +441,32 @@ class TestThaiNCMTraining(unittest.TestCase):
         ans2 = _extract_answer(txt2)
         self.assertNotIn("<|think|>", ans2)
         self.assertTrue(ans2.startswith("def g():"))
+
+    def test_generator_decode_preserves_think_and_answer_tags(self):
+        from types import SimpleNamespace
+        from utils.generation import Generator
+        special = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>", **THINK_SPECIAL_TOKENS}
+        vocab = {i: tok.encode("utf-8") for i, tok in enumerate(special.values())}
+        vocab[len(vocab)] = "สวัสดี".encode("utf-8")
+        tok = BPETokenizer(vocab, [], special_tokens=special, pretokenize_pattern=THAI_CODE_PRETOKENIZE_PATTERN)
+        fake = Generator.__new__(Generator)
+        fake.tokenizer = SimpleNamespace(pre_tokenizer=tok)
+        fake.eos = tok.eos_token_id
+        fake.pad = tok.pad_token_id
+        fake.cut_at_eos = True
+        fake.preserve_special_tags = True
+        ids = [
+            tok.special_token_ids["<|think|>"],
+            len(vocab) - 1,
+            tok.special_token_ids["<|/think|>"],
+            tok.special_token_ids["<|answer|>"],
+            len(vocab) - 1,
+            tok.special_token_ids["<|/answer|>"],
+            tok.eos_token_id,
+            len(vocab) - 1,
+        ]
+        decoded = fake.decode(ids)
+        self.assertEqual(decoded, "<|think|>สวัสดี<|/think|><|answer|>สวัสดี<|/answer|>")
 
 
 if __name__ == "__main__":

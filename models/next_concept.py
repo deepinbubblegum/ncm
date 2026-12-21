@@ -458,11 +458,11 @@ class NextConceptTransformer(Transformer):
             levels_target = tuple(self.levels[self._lvl_first:])
             level_pad_biases = None
             if prefix_pad_mask is not None:
-                p_bias = torch.where(
-                    prefix_pad_mask[:, None, None, :],
-                    torch.tensor(float('-inf'), dtype=x.dtype, device=x.device),
-                    torch.tensor(0.0, dtype=x.dtype, device=x.device),
-                )
+                # Graph-break-free additive bias for torch.compile.
+                p_bias = torch.zeros(
+                    (prefix_pad_mask.shape[0], 1, 1, P),
+                    dtype=x.dtype, device=x.device,
+                ).masked_fill(prefix_pad_mask[:, None, None, :], float('-inf'))
                 level_pad_biases = [p_bias] + [
                     F.pad(p_bias, (0, lk), value=0.0) for lk in levels_target
                 ]
