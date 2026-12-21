@@ -38,6 +38,7 @@ from scripts.eval_thai_code import (
     run_partial_asserts,
     thai_alpha_ratio,
 )
+from scripts.prepare_sft_data import _extract_fields
 
 _DEF_RE = re.compile(r"\bdef\s+([A-Za-z_]\w*)\s*\(")
 
@@ -140,9 +141,10 @@ def validate_pack(
         names: set[str] = set()
 
         for i, r in enumerate(rows):
-            prompt = str(r.get("prompt") or "")
-            think = str(r.get("think") or "")
-            answer = str(r.get("answer") or r.get("reference") or "")
+            ext_p, ext_t, ext_a = _extract_fields(r)
+            prompt = ext_p
+            think = ext_t
+            answer = ext_a or str(r.get("reference") or "")
             tests = str(r.get("tests") or "")
             blob = "\n".join((prompt, think, answer))
             if blob != unicodedata.normalize("NFC", blob):

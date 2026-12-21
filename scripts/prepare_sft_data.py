@@ -530,7 +530,12 @@ def main():
     torch.save(_pack_split([(p, t) for p, t, _, _, _ in val_rows], args.prefix_len, args.target_len, pad_id, eos_id), out_dir / "val_pairs.pt")
 
     with (out_dir / "test_prompts.pickle").open("wb") as f:
-        pickle.dump([pt for _, _, pt, _, _ in val_rows], f)
+        # For 2-stage "answer" rows, decode the packed `p_ids` so `<|/think|>` is never lost on right-truncation.
+        val_prompts_out = [
+            tok.decode(p, skip_special_tokens=False) if (args.two_stage and st == "answer") else pt
+            for p, _, pt, _, st in val_rows
+        ]
+        pickle.dump(val_prompts_out, f)
     with (out_dir / "test_refs.pickle").open("wb") as f:
         pickle.dump([tt for _, _, _, tt, _ in val_rows], f)
 
