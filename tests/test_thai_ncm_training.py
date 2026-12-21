@@ -490,6 +490,85 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertEqual(w[len(vocab) - 1].item(), 1.0)
         self.assertGreaterEqual(len(boosted), 4)
 
+    def test_prepare_sft_local_repeat_has_no_train_val_leakage(self):
+        import json, pickle, subprocess, sys, tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            tok_dir = td / "tok"
+            tok_dir.mkdir()
+            special = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>", **THINK_SPECIAL_TOKENS}
+            vocab = {i: s.encode("utf-8") for i, s in enumerate(special.values())}
+            for w in ("hello", "world", "def", "a", "b", " ", "\n", "return", "คิด", "คำตอบ"):
+                if w.encode("utf-8") not in vocab.values():
+                    vocab[len(vocab)] = w.encode("utf-8")
+            # Ensure all single bytes exist for clean fallback encoding.
+            existing = set(vocab.values())
+            for byte_val in range(256):
+                bv = bytes([byte_val])
+                if bv not in existing:
+                    vocab[len(vocab)] = bv
+                    existing.add(bv)
+            (tok_dir / f"bpe_vocab_{len(vocab)}.pickle").write_bytes(pickle.dumps(vocab))
+            (tok_dir / f"bpe_merges_{len(vocab)}.pickle").write_bytes(pickle.dumps([]))
+            (tok_dir / "meta.json").write_text(json.dumps({
+                "pretokenizer": "thai_code_v2",
+                "special_tokens": special,
+                "vocab_size": len(vocab),
+            }), encoding="utf-8")
+
+            base_jsonl = td / "base.jsonl"
+            base_rows = [{"prompt": f"base_{i}", "think": "คิด", "answer": f"ans_{i}"} for i in range(10)]
+            base_jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in base_rows), encoding="utf-8")
+
+            local_jsonl = td / "local.jsonl"
+            local_rows = [{"prompt": f"local_{i}", "think": "คิด", "answer": f"def f{i}(): return {i}"} for i in range(10)]
+            local_jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in local_rows), encoding="utf-8")
+
+            out_dir = td / "sft_out"
+            subprocess.run([
+                sys.executable, "scripts/prepare_sft_data.py",
+                "--input-jsonl", str(base_jsonl),
+                "--thai-code-local-jsonl", str(local_jsonl),
+                "--local-code-repeat", "5",
+                "--tokenizer-dir", str(tok_dir),
+                "--vocab-size", str(len(vocab)),
+                "--out-dir", str(out_dir),
+                "--prefix-len", "32",
+                "--target-len", "64",
+                "--val-ratio", "0.2",
+            ], check=True, capture_output=True, text=True)
+
+            meta = json.loads((out_dir / "sft_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["local_thai_code_unique"], 10)
+            self.assertEqual(meta["local_thai_code_val_samples"], 2)
+            self.assertEqual(meta["local_thai_code_samples"], 8 * 5)
+
+            tr = torch.load(out_dir / "train_pairs.pt", weights_only=True)["prefix_ids"]
+            va = torch.load(out_dir / "val_pairs.pt", weights_only=True)["prefix_ids"]
+            tr_set = {tuple(row.tolist()) for row in tr}
+            va_set = {tuple(row.tolist()) for row in va}
+            self.assertEqual(len(tr_set & va_set), 0)
+
+    def test_polish_candidate_drift_guard(self):
+        from scripts.polish_vqvae_sft import is_better_polish_candidate
+
+        before = {"special_tags_exact": 0, "probe_token_accuracy": 0.79, "val_ce": 0.36}
+        tags_ok_drifted = {"special_tags_exact": 4, "probe_token_accuracy": 0.97, "val_ce": 0.80}
+        tags_ok_clean = {"special_tags_exact": 4, "probe_token_accuracy": 0.95, "val_ce": 0.38}
+        tags_ok_better_clean = {"special_tags_exact": 4, "probe_token_accuracy": 0.98, "val_ce": 0.39}
+        tags_ok_best_but_drifted = {"special_tags_exact": 4, "probe_token_accuracy": 1.00, "val_ce": 0.70}
+
+        # Escape 0/4 even if drifted.
+        self.assertTrue(is_better_polish_candidate(tags_ok_drifted, before, 0.36, 0.15))
+        # Prefer clean 4/4 over drifted 4/4 even with slightly lower probe_acc.
+        self.assertTrue(is_better_polish_candidate(tags_ok_clean, tags_ok_drifted, 0.36, 0.15))
+        # Reject drifted candidate against clean best.
+        self.assertFalse(is_better_polish_candidate(tags_ok_best_but_drifted, tags_ok_clean, 0.36, 0.15))
+        # Accept higher probe_acc within drift guard.
+        self.assertTrue(is_better_polish_candidate(tags_ok_better_clean, tags_ok_clean, 0.36, 0.15))
+
 
 if __name__ == "__main__":
     unittest.main()

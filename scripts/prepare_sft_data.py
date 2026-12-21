@@ -371,38 +371,81 @@ def main():
         if thai_code_count >= args.max_thai_code_samples:
             break
 
+    local_unique: list[tuple[list[int], list[int], str, str]] = []
+    local_unique_ratios: list[float] = []
     if args.thai_code_local_jsonl:
         local_path = Path(args.thai_code_local_jsonl)
         local_rows = [json.loads(ln) for ln in local_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        rep = max(1, int(args.local_code_repeat))
-        for _ in range(rep):
-            for rec in local_rows:
-                prompt, think, answer = _extract_fields(rec)
-                if not prompt or not answer:
-                    dropped_empty += 1
-                    continue
-                prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
-                p_ids = encode_fast(prefix_txt)
-                t_ids = encode_fast(target_txt)
-                if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
-                    dropped_long_prompt += 1
-                    continue
-                if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
-                    dropped_long += 1
-                    continue
-                if raw_think:
-                    thought_ratios.append(_thai_char_ratio(raw_think))
-                encoded.append((p_ids, t_ids, prefix_txt, target_txt))
-                local_code_count += 1
+        seen_local: set[str] = set()
+        for rec in local_rows:
+            prompt, think, answer = _extract_fields(rec)
+            if not prompt or not answer:
+                dropped_empty += 1
+                continue
+            prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
+            if prefix_txt in seen_local:
+                continue
+            seen_local.add(prefix_txt)
+            p_ids = encode_fast(prefix_txt)
+            t_ids = encode_fast(target_txt)
+            if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
+                dropped_long_prompt += 1
+                continue
+            if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
+                dropped_long += 1
+                continue
+            local_unique.append((p_ids, t_ids, prefix_txt, target_txt))
+            local_unique_ratios.append(_thai_char_ratio(raw_think) if raw_think else -1.0)
 
-    if len(encoded) < 2:
-        raise ValueError(f"Need at least 2 valid SFT samples, got {len(encoded)}")
+    if len(encoded) + len(local_unique) < 2:
+        raise ValueError(f"Need at least 2 valid SFT samples, got {len(encoded) + len(local_unique)}")
 
+    # Split non-local and unique local sets BEFORE repeating local train rows to prevent train/val leakage.
     rng = random.Random(args.seed)
     rng.shuffle(encoded)
-    n_val = max(1, int(round(len(encoded) * args.val_ratio)))
-    val_rows = encoded[:n_val]
-    train_rows = encoded[n_val:]
+    if encoded:
+        n_val = max(1, int(round(len(encoded) * args.val_ratio))) if len(encoded) >= 2 else 0
+        val_rows = encoded[:n_val]
+        train_rows = encoded[n_val:]
+    else:
+        val_rows, train_rows = [], []
+
+    local_val: list[tuple[list[int], list[int], str, str]] = []
+    local_train: list[tuple[list[int], list[int], str, str]] = []
+    if local_unique:
+        order = list(range(len(local_unique)))
+        rng.shuffle(order)
+        if len(local_unique) >= 2 and (not val_rows or args.val_ratio > 0.0):
+            n_lval = max(1, int(round(len(local_unique) * args.val_ratio)))
+            if n_lval >= len(local_unique):
+                n_lval = len(local_unique) - 1
+        else:
+            n_lval = 0
+        lval_idx = set(order[:n_lval])
+        rep = max(1, int(args.local_code_repeat))
+        for i in order:
+            row = local_unique[i]
+            ratio_i = local_unique_ratios[i]
+            if i in lval_idx:
+                local_val.append(row)
+                if ratio_i >= 0.0:
+                    thought_ratios.append(ratio_i)
+            else:
+                for _ in range(rep):
+                    local_train.append(row)
+                    if ratio_i >= 0.0:
+                        thought_ratios.append(ratio_i)
+        local_code_count = len(local_train)
+        val_rows.extend(local_val)
+        train_rows.extend(local_train)
+
+    if not val_rows or not train_rows:
+        pool = train_rows + val_rows
+        val_rows = pool[:1]
+        train_rows = pool[1:]
+    rng.shuffle(train_rows)
+    rng.shuffle(val_rows)
+    all_rows = train_rows + val_rows
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -414,13 +457,13 @@ def main():
     with (out_dir / "test_refs.pickle").open("wb") as f:
         pickle.dump([tt for _, _, _, tt in val_rows], f)
 
-    total_tgt_tokens = len(encoded) * max(args.target_len, 1)
-    non_pad_tgt_tokens = sum(min(len(t) + 1, args.target_len) for _, t, _, _ in encoded)
+    total_tgt_tokens = len(all_rows) * max(args.target_len, 1)
+    non_pad_tgt_tokens = sum(min(len(t) + 1, args.target_len) for _, t, _, _ in all_rows)
     tag_counts = {}
     for tag_name in ("<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>"):
         tid = tok.special_token_ids.get(tag_name)
         if tid is not None:
-            tag_counts[tag_name] = sum(t.count(tid) for _, t, _, _ in encoded)
+            tag_counts[tag_name] = sum(t.count(tid) for _, t, _, _ in all_rows)
 
     sft_meta = {
         "train_samples": len(train_rows),
@@ -429,14 +472,16 @@ def main():
         "code_samples": code_count,
         "thai_code_samples": thai_code_count,
         "local_thai_code_samples": local_code_count,
+        "local_thai_code_unique": len(local_unique),
+        "local_thai_code_val_samples": len(local_val),
         "used_hf_fast_tokenizer": hf_tok is not None,
         "prefix_len": args.prefix_len,
         "target_len": args.target_len,
         "eos_token_id": eos_id,
         "pad_token_id": pad_id,
         "vocab_size": tok.vocab_size,
-        "avg_prompt_tokens": round(sum(len(p) for p, _, _, _ in encoded) / len(encoded), 2),
-        "avg_target_tokens": round(sum(len(t) for _, t, _, _ in encoded) / len(encoded), 2),
+        "avg_prompt_tokens": round(sum(len(p) for p, _, _, _ in all_rows) / len(all_rows), 2),
+        "avg_target_tokens": round(sum(len(t) for _, t, _, _ in all_rows) / len(all_rows), 2),
         "pad_token_ratio": round(1.0 - (non_pad_tgt_tokens / max(total_tgt_tokens, 1)), 4),
         "special_tag_counts": tag_counts,
         "avg_thai_thought_ratio": round(sum(thought_ratios) / len(thought_ratios), 4) if thought_ratios else None,

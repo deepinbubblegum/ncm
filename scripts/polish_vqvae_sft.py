@@ -81,7 +81,86 @@ def build_special_tag_weights(tok: BPETokenizer, vocab_size: int, boost: float, 
 
 
 @torch.no_grad()
-def verify_special_tag_recon(model: VQVAE, tok: BPETokenizer, ctx_len: int, device, probe_text: str = PROBE_TEXT) -> dict:
+def eval_general_ce(
+    model: VQVAE,
+    val_bin,
+    ctx_len: int,
+    device,
+    *,
+    batch_size: int = 8,
+    n_batches: int = 4,
+    amp: bool = False,
+    amp_dtype: str = "bf16",
+) -> float | None:
+    """Measure deterministic reconstruction CE on fixed general val.bin windows (drift guard)."""
+    if val_bin is None or len(val_bin) < ctx_len:
+        return None
+    n_windows = len(val_bin) // ctx_len
+    total_windows = min(n_windows, max(1, int(batch_size) * int(n_batches)))
+    if total_windows <= 0:
+        return None
+    was_training = model.training
+    vq_was_training = model.vq.training
+    model.eval()
+    losses = []
+    # Spread indices evenly across val.bin so every gate step compares the exact same windows.
+    step_stride = max(1, n_windows // total_windows)
+    indices = [min(i * step_stride, n_windows - 1) for i in range(total_windows)]
+    for start in range(0, len(indices), max(1, int(batch_size))):
+        chunk = indices[start : start + max(1, int(batch_size))]
+        rows = [val_bin[idx * ctx_len : (idx + 1) * ctx_len] for idx in chunk]
+        if isinstance(rows[0], torch.Tensor):
+            x = torch.stack(rows, dim=0).to(device=device, dtype=torch.long)
+        else:
+            import numpy as np
+            x = torch.from_numpy(np.stack(rows, axis=0).astype("int64")).to(device=device, dtype=torch.long)
+        with get_autocast(device, amp, amp_dtype):
+            logits, _, _, _, _ = model(x)
+            ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1))
+        losses.append(float(ce.item()) * len(chunk))
+    if was_training:
+        model.train()
+        if not vq_was_training:
+            model.vq.eval()
+    return round(sum(losses) / max(len(indices), 1), 4)
+
+
+def is_better_polish_candidate(
+    cand: dict,
+    best: dict,
+    before_val_ce: float | None,
+    max_val_ce_drift: float,
+) -> bool:
+    """Accept a candidate if it improves (tags, probe_acc, -val_ce) without drifting general val_ce."""
+    cand_tags = int(cand["special_tags_exact"])
+    best_tags = int(best["special_tags_exact"])
+    cand_acc = float(cand["probe_token_accuracy"])
+    best_acc = float(best["probe_token_accuracy"])
+    cand_ce = cand.get("val_ce")
+    best_ce = best.get("val_ce")
+
+    # Never stay trapped at incomplete special tags just because val_ce drifted slightly.
+    if cand_tags > best_tags:
+        return True
+    if cand_tags < best_tags:
+        return False
+
+    cand_drifted = before_val_ce is not None and cand_ce is not None and float(cand_ce) > float(before_val_ce) + float(max_val_ce_drift)
+    best_drifted = before_val_ce is not None and best_ce is not None and float(best_ce) > float(before_val_ce) + float(max_val_ce_drift)
+    if cand_drifted and not best_drifted:
+        return False
+    if best_drifted and not cand_drifted:
+        return True
+
+    if cand_acc != best_acc:
+        return cand_acc > best_acc
+    if cand_ce is not None and best_ce is not None:
+        return float(cand_ce) < float(best_ce)
+    return False
+
+
+@torch.no_grad()
+def verify_special_tag_recon(model: VQVAE, tok: BPETokenizer, ctx_len: int, device, probe_text: str = PROBE_TEXT, freeze_vq: bool = False) -> dict:
     model.eval()
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 1
     ids = tok.encode(probe_text)
@@ -113,6 +192,8 @@ def verify_special_tag_recon(model: VQVAE, tok: BPETokenizer, ctx_len: int, devi
                 tag_ok += 1
     overall_acc = sum(1 for g, p in zip(gold, pred) if g == p) / max(eff, 1)
     model.train()
+    if freeze_vq:
+        model.vq.eval()
     return {
         "special_tags_exact": tag_ok,
         "special_tags_total": tag_total,
@@ -129,6 +210,7 @@ def main():
     ap.add_argument("--init-ckpt", required=True, help="Stage 1 tokenizer_best.pt")
     ap.add_argument("--out-ckpt", default=None, help="Override output checkpoint path")
     ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--freeze-vq", action="store_true", help="Freeze VQ codebook & EMA buffers (keeps Stage 2 generator aligned and prevents val_ce drift)")
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
 
@@ -155,8 +237,25 @@ def main():
 
     model = VQVAE(**vq_dict).to(device)
     load_checkpoint(resolve_path(root, args.init_ckpt), model=model, map_location=device, strict=True)
+    freeze_vq = bool(args.freeze_vq or cfg.train.get("freeze_vq", False))
+    if freeze_vq:
+        for p in model.vq.parameters():
+            p.requires_grad = False
+        model.vq.eval()
+        print("Stage 1.5 VQ-VAE polish: freeze_vq=True (VQ codebook & EMA buffers frozen for Stage 2 alignment)")
 
     train_bin = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype), device=device)
+    val_bin_name = cfg.data.get("val_bin", "val.bin")
+    val_bin_path = data_dir / val_bin_name if val_bin_name else None
+    val_bin = (
+        load_bin(val_bin_path, str(cfg.data.dtype), device=device)
+        if (val_bin_path is not None and val_bin_path.is_file())
+        else None
+    )
+    val_eval_batches = int(cfg.train.get("val_eval_batches", 4))
+    val_eval_bs = int(cfg.train.get("val_eval_batch_size", 8))
+    max_val_ce_drift = float(cfg.train.get("max_val_ce_drift", 0.15))
+
     sft_train = load_conditional_pairs(sft_dir / cfg.data.get("train_pairs", "train_pairs.pt"))
     sft_targets = sft_train["target_ids"]
     ctx_len = int(cfg.model.context_length)
@@ -166,22 +265,29 @@ def main():
     boost = float(cfg.train.get("special_tag_loss_weight", 5.0))
     pad_w = float(cfg.train.get("pad_loss_weight", 0.2))
     ce_weight, boosted = build_special_tag_weights(tok, int(cfg.model.in_vocab_size), boost, device, pad_weight=pad_w)
-    print(f"Stage 1.5 VQ-VAE polish: boosted {boosted} by {boost}x (pad_loss_weight={pad_w})")
+    print(f"Stage 1.5 VQ-VAE polish: boosted {boosted} by {boost}x (pad_loss_weight={pad_w}, max_val_ce_drift={max_val_ce_drift})")
 
-    before = verify_special_tag_recon(model, tok, ctx_len, device)
-    print(f"BEFORE polish: special_tags={before['special_tags_exact']}/{before['special_tags_total']} probe_acc={before['probe_token_accuracy']:.4f}")
-    best_score = (before["special_tags_exact"], before["probe_token_accuracy"])
+    before = verify_special_tag_recon(model, tok, ctx_len, device, freeze_vq=freeze_vq)
+    before_val_ce = eval_general_ce(
+        model, val_bin, ctx_len, device,
+        batch_size=val_eval_bs, n_batches=val_eval_batches,
+        amp=bool(cfg.train.amp), amp_dtype=str(cfg.train.amp_dtype),
+    )
+    before["val_ce"] = before_val_ce
+    val_ce_msg = f" val_ce={before_val_ce:.4f}" if before_val_ce is not None else ""
+    print(f"BEFORE polish: special_tags={before['special_tags_exact']}/{before['special_tags_total']} probe_acc={before['probe_token_accuracy']:.4f}{val_ce_msg}")
+    best_entry = {"step": 0, **before}
     out_path = resolve_path(root, args.out_ckpt or cfg.train.out_ckpt)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     save_checkpoint(
         out_path, model, optimizer=None, step=0,
-        extra={"config": OmegaConf.to_container(cfg, resolve=True), "polish_eval": [before]},
+        extra={"config": OmegaConf.to_container(cfg, resolve=True), "polish_eval": [best_entry]},
     )
 
     adamw_kwargs = dict(lr=float(cfg.train.lr), betas=(0.9, 0.95), weight_decay=float(cfg.train.weight_decay))
     if device.type == "cuda":
         adamw_kwargs["fused"] = True
-    optimizer = torch.optim.AdamW(model.parameters(), **adamw_kwargs)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], **adamw_kwargs)
 
     total_steps = int(args.steps or cfg.train.max_steps)
     batch_size = int(cfg.train.batch_size)
@@ -195,6 +301,8 @@ def main():
     bs_gen = max(0, batch_size - bs_sft)
 
     model.train()
+    if freeze_vq:
+        model.vq.eval()
     optimizer.zero_grad(set_to_none=True)
     running_ce = running_vq = 0.0
     history = []
@@ -232,26 +340,36 @@ def main():
             running_ce = running_vq = 0.0
 
         if (step + 1) % eval_every == 0 or step + 1 == total_steps:
-            rep = verify_special_tag_recon(model, tok, ctx_len, device)
-            score = (rep["special_tags_exact"], rep["probe_token_accuracy"])
+            rep = verify_special_tag_recon(model, tok, ctx_len, device, freeze_vq=freeze_vq)
+            val_ce = eval_general_ce(
+                model, val_bin, ctx_len, device,
+                batch_size=val_eval_bs, n_batches=val_eval_batches,
+                amp=bool(cfg.train.amp), amp_dtype=str(cfg.train.amp_dtype),
+            )
+            rep["val_ce"] = val_ce
+            entry = {"step": step + 1, **rep}
             mark = ""
-            if score > best_score:
-                best_score = score
+            if is_better_polish_candidate(entry, best_entry, before_val_ce, max_val_ce_drift):
+                best_entry = entry
                 save_checkpoint(
                     out_path, model, optimizer=None, step=step,
-                    extra={"config": OmegaConf.to_container(cfg, resolve=True), "polish_eval": history + [{"step": step + 1, **rep}]},
+                    extra={"config": OmegaConf.to_container(cfg, resolve=True), "polish_eval": history + [entry]},
                 )
                 mark = " *NEW BEST*"
+            elif before_val_ce is not None and val_ce is not None and val_ce > before_val_ce + max_val_ce_drift:
+                mark = " [drift guard]"
+            vc_msg = f" val_ce={val_ce:.4f}" if val_ce is not None else ""
             print(
                 f"  gate step {step+1}: special_tags={rep['special_tags_exact']}/{rep['special_tags_total']} "
-                f"probe_acc={rep['probe_token_accuracy']:.4f}{mark}"
+                f"probe_acc={rep['probe_token_accuracy']:.4f}{vc_msg}{mark}"
             )
-            history.append({"step": step + 1, **rep})
+            history.append(entry)
 
-    after = max(history, key=lambda h: (h["special_tags_exact"], h["probe_token_accuracy"])) if history else before
+    after = best_entry
     eval_path = out_path.parent / "polish_eval.json"
     eval_path.write_text(json.dumps({"before": before, "best": after, "history": history}, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"BEST polish: special_tags={after['special_tags_exact']}/{after['special_tags_total']} probe_acc={after['probe_token_accuracy']:.4f}")
+    after_vc = f" val_ce={after['val_ce']:.4f}" if after.get("val_ce") is not None else ""
+    print(f"BEST polish (step {after['step']}): special_tags={after['special_tags_exact']}/{after['special_tags_total']} probe_acc={after['probe_token_accuracy']:.4f}{after_vc}")
     print(f"saved {out_path} and {eval_path}")
 
 
