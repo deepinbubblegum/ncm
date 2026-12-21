@@ -44,7 +44,7 @@ from scripts.eval_thai_code import (
     _run_python_asserts,
     thai_alpha_ratio,
 )
-from scripts.train_generator import build_target_layout
+from scripts.train_generator import build_per_level_content_weights, build_target_layout
 from tokenization.bpe_tokenizer import (
     BPETokenizer,
     LEGACY_GPT2_PRETOKENIZE_PATTERN,
@@ -101,8 +101,20 @@ def group_relative_advantages(rewards: torch.Tensor, eps: float = 1e-6) -> torch
     return (rewards - mean) / (std + eps)
 
 
-def compute_sequence_code_logprobs(model, vqvae, prefix_ids, prefix_pad_mask, code_idx, cfg, layout):
-    """Evaluate sum log-prob of a sampled discrete VQ code hierarchy under `model`."""
+def compute_sequence_code_logprobs(
+    model,
+    vqvae,
+    prefix_ids,
+    prefix_pad_mask,
+    code_idx,
+    cfg,
+    layout,
+    *,
+    target_tok_ids: torch.Tensor | None = None,
+    pad_id: int = 1,
+    pad_span_weight: float = 0.1,
+):
+    """Evaluate pad-aware length-normalized log-prob of a sampled discrete VQ code hierarchy."""
     query_l0 = bool(getattr(cfg.model, "query_level0", False))
     l0_ar = bool(getattr(cfg.model, "l0_autoregressive", False)) and query_l0
     prefix_len = int(cfg.model.prefix_len)
@@ -124,15 +136,25 @@ def compute_sequence_code_logprobs(model, vqvae, prefix_ids, prefix_pad_mask, co
         logits = model(torch.cat([z_prefix, target_in], dim=1), prefix_pad_mask=prefix_pad_mask)
 
     _, level_slices = layout
+    content_weights = (
+        build_per_level_content_weights(target_tok_ids, pad_id, level_slices, pad_span_weight, logits.device, torch.float32)
+        if (target_tok_ids is not None and float(pad_span_weight) < 1.0)
+        else None
+    )
     total_lp = logits.new_zeros((B,), dtype=torch.float32)
-    total_toks = 0
-    for _, start, end, vs in level_slices:
+    total_w = logits.new_zeros((B,), dtype=torch.float32)
+    for k, (_, start, end, vs) in enumerate(level_slices):
         log_p = F.log_softmax(logits[:, start:end, :vs].float(), dim=-1)
         tok_lp = log_p.gather(-1, targets[:, start:end].unsqueeze(-1)).squeeze(-1)
-        total_lp = total_lp + tok_lp.sum(dim=-1)
-        total_toks += (end - start)
-    # Length-normalized mean log-prob keeps gradients stable across hierarchy sizes.
-    return total_lp / max(total_toks, 1)
+        if content_weights is not None:
+            cw = content_weights[k]
+            total_lp = total_lp + (tok_lp * cw).sum(dim=-1)
+            total_w = total_w + cw.sum(dim=-1)
+        else:
+            total_lp = total_lp + tok_lp.sum(dim=-1)
+            total_w = total_w + float(end - start)
+    # Pad-aware weighted mean log-prob keeps RL gradients focused on generated content & EOS.
+    return total_lp / total_w.clamp_min(1.0)
 
 
 def _load_bpe(data_dir: Path, vocab_size: int):
@@ -163,6 +185,7 @@ def _grpo_step(
     device,
     pad_id: int,
     eos_id: int,
+    pad_span_weight: float = 0.1,
     timeout_s: float = 2.0,
 ):
     """Run one parallel GRPO step on a single prompt; returns metrics dict (and loss tensor)."""
@@ -183,11 +206,13 @@ def _grpo_step(
             temperature=temperature,
             top_k=40,
             top_p=0.95,
-            soft_decisions=False,
+            soft_decisions=True,
+            soft_entropy_threshold=0.0,
             use_kv_cache=True,
             return_latent=True,
         )
-        tok_ids = vqvae.decoder(latents).argmax(dim=-1).tolist()
+        tok_tensor = vqvae.decoder(latents).argmax(dim=-1)
+        tok_ids = tok_tensor.tolist()
 
     rewards_list = []
     passed_cnt = 0
@@ -204,9 +229,19 @@ def _grpo_step(
     adv = group_relative_advantages(rewards)
 
     policy.train()
-    new_lp = compute_sequence_code_logprobs(policy, vqvae, prefix_batch, pad_mask, code_idx, cfg, layout)
+    new_lp = compute_sequence_code_logprobs(
+        policy, vqvae, prefix_batch, pad_mask, code_idx, cfg, layout,
+        target_tok_ids=tok_tensor, pad_id=pad_id, pad_span_weight=pad_span_weight,
+    )
     with torch.no_grad():
-        ref_lp = compute_sequence_code_logprobs(ref_model, vqvae, prefix_batch, pad_mask, code_idx, cfg, layout) if ref_model is not None else new_lp.detach()
+        ref_lp = (
+            compute_sequence_code_logprobs(
+                ref_model, vqvae, prefix_batch, pad_mask, code_idx, cfg, layout,
+                target_tok_ids=tok_tensor, pad_id=pad_id, pad_span_weight=pad_span_weight,
+            )
+            if ref_model is not None
+            else new_lp.detach()
+        )
 
     # Exact GRPO-style objective (on-policy single update per rollout + unbiased positive KL estimator).
     log_r = (ref_lp - new_lp).clamp(-10.0, 10.0)
@@ -232,7 +267,8 @@ def main():
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--group-size", type=int, default=8)
     ap.add_argument("--lr", type=float, default=1.0e-5)
-    ap.add_argument("--temperature", type=float, default=0.9)
+    ap.add_argument("--temperature", type=float, default=0.6)
+    ap.add_argument("--pad-span-weight", type=float, default=0.1)
     ap.add_argument("--kl-beta", type=float, default=0.04)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--device", default=None)
@@ -283,6 +319,7 @@ def main():
                 str(prob["prompt"]), str(prob["tests"]), cfg, layout,
                 group_size=args.group_size, temperature=args.temperature,
                 kl_beta=args.kl_beta, device=device, pad_id=pad_id, eos_id=eos_id,
+                pad_span_weight=args.pad_span_weight,
             )
         loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)

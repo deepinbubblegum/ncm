@@ -306,9 +306,57 @@ class TestThaiNCMTraining(unittest.TestCase):
         pad_mask = torch.zeros(3, 4, dtype=torch.bool)
         code_idx = torch.randint(0, 16, (3, 14))
         lp = compute_sequence_code_logprobs(gen, vqvae, prefix, pad_mask, code_idx, cfg, layout)
-        loss = -(adv * lp).mean()
+        # Pad-aware log-prob downweights pure-pad target spans and still backprops finite grads.
+        tok_ids = torch.tensor([
+            [5, 6, 0, 1, 1, 1, 1, 1],
+            [5, 6, 7, 8, 9, 0, 1, 1],
+            [5, 6, 7, 8, 9, 10, 11, 0],
+        ], dtype=torch.long)
+        lp_pad = compute_sequence_code_logprobs(
+            gen, vqvae, prefix, pad_mask, code_idx, cfg, layout,
+            target_tok_ids=tok_ids, pad_id=1, pad_span_weight=0.1,
+        )
+        self.assertFalse(torch.allclose(lp_pad[0], lp[0]))
+        loss = -(adv * lp_pad).mean()
         loss.backward()
         self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all() for p in gen.parameters()))
+
+    def test_eval_gsm8k_th_extraction_and_scoring(self):
+        from scripts.eval_gsm8k_th import extract_final_number, numbers_match, score_samples
+
+        self.assertEqual(extract_final_number("วิธีทำ...\n#### 18"), 18.0)
+        self.assertEqual(extract_final_number("ดังนั้น \\boxed{1,250.5}"), 1250.5)
+        self.assertEqual(extract_final_number("คำตอบคือ 7.5 บาท"), 7.5)
+        self.assertEqual(extract_final_number("<|think|>คิด 3+4=7<|/think|><|answer|>ได้ 7<|/answer|>"), 7.0)
+        self.assertIsNone(extract_final_number("ไม่มีตัวเลขเลย"))
+        self.assertTrue(numbers_match(42.0, 42.00001))
+        self.assertFalse(numbers_match(42.0, 43.0))
+        self.assertFalse(numbers_match(None, 42.0))
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            probs = [
+                {"id": "g0", "prompt": "1+1=?", "gold_answer": 2.0},
+                {"id": "g1", "prompt": "5*3=?", "gold_answer": 15.0},
+                {"id": "g2", "prompt": "10-4=?", "gold_answer": 6.0},
+            ]
+            samps = [
+                {"dataset_index": 0, "output": "<|think|>บวกเลขหนึ่งกับหนึ่งได้สอง<|/think|><|answer|>คำตอบคือ 2<|/answer|>"},
+                {"dataset_index": 1, "output": "<|think|>multiply five by three<|/think|><|answer|>14<|/answer|>"},
+                {"dataset_index": 2, "output": "คำตอบคือ 6"},
+            ]
+            pp = d / "probs.jsonl"
+            sp = d / "samps.jsonl"
+            pp.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in probs), encoding="utf-8")
+            sp.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in samps), encoding="utf-8")
+            rep = score_samples(pp, sp, min_thai_ratio=0.6)
+        self.assertEqual(rep["total"], 3)
+        self.assertEqual(rep["correct"], 2)
+        self.assertEqual(rep["extracted"], 3)
+        self.assertAlmostEqual(rep["accuracy"], round(2 / 3, 4), places=4)
+        self.assertAlmostEqual(rep["think_tag_rate"], round(2 / 3, 4), places=4)
+        self.assertAlmostEqual(rep["thai_thought_pass_rate"], round(1 / 3, 4), places=4)
 
     def test_build_code_syntax_weights(self):
         import pickle
