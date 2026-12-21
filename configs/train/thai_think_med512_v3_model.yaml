@@ -1,0 +1,112 @@
+# Assembled model config for Medium v3 (12L/768d, VQ 512d/dec6/4k6+8k6) Thai-Thinking NCM
+
+task: thai-think-med512-v3
+checkpoints:
+  generator: generator.pt
+  tokenizer: tokenizer.pt
+  bpe_vocab: bpe_vocab_32768.pickle
+  bpe_merges: bpe_merges_32768.pickle
+data:
+  test: test_prompts.pickle
+  test_refs: test_refs.pickle
+
+model:
+  n_layer: 12
+  n_head: 12
+  bias: true
+  dropout: 0.15
+  n_embd: 768
+  context_length: 768
+  prefix_len: 256
+  raw_token_prefix: true
+  prefix_pad_token_id: 1
+  vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 8192, 8192, 8192, 8192, 8192, 8192]
+  predict_level0: false
+  query_level0: true
+  l0_autoregressive: true
+  attn_pattern: block_diagonal
+  use_positional_encoding: true
+  use_level_encoding: true
+  use_rope: true
+  rope_base: 100000
+  use_qk_norm: true
+  use_flex_attention: false
+  post_upsample_conv:
+    enabled: true
+    kernel_size: 3
+  tie_heads_to_codebook: true
+  tie_heads_learn_scale: true
+  tie_heads_bias: true
+
+tokenizer:
+  pre_tokenizer:
+    name: bpe
+    tokenizer: bpe
+    pretokenize_pattern: thai_code_v2
+    vocab_file_path: bpe_vocab_32768.pickle
+    merges_file_path: bpe_merges_32768.pickle
+    special_tokens:
+      eos_token: <|endoftext|>
+      pad_token: <|pad|>
+      think_start: <|think|>
+      think_end: <|/think|>
+      answer_start: <|answer|>
+      answer_end: <|/answer|>
+      user_token: <|user|>
+      assistant_token: <|assistant|>
+  vqvae:
+    in_vocab_size: 32768
+    context_length: 512
+    embed_dim: 512
+    n_layers: 8
+    compression_factor: 1
+    dropout: 0.1
+    use_qk_norm: true
+    pre_quant_groupnorm: 8
+    pre_quant_dropout: 0.0
+    enc_positional: false
+    dec_positional: true
+    dec_layers: 6
+    vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 8192, 8192, 8192, 8192, 8192, 8192]
+    checkpoint_path: tokenizer.pt
+    vector_quantizer_config:
+      clss: multiscale_residual_vector_quantizer
+      decay: 0.95
+      epsilon: 1.0e-05
+      commitment_cost: 0.25
+      restart_threshold: 0.0
+      learned_l1_sampling: true
+      learned_l1_cascade: true
+      learned_l1_cascade_base: 4
+      learned_l1_cascade_norm: true
+      learned_l1_cascade_norm_final: true
+      learned_all_sampling: false
+      quant_resi:
+        enabled: true
+        ratio: 0.5
+        share_mode: 0
+        learnable_ratio: false
+      aux:
+        fine_drop:
+          prob_start: 0.0
+          prob: 0.0
+          anneal_steps: 0
+          min_keep: 1
+      levels:
+        use_manual_levels: true
+        manual_levels: [4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512]
+
+generation:
+  soft_decisions: true
+  soft_temperature: 1.0
+  soft_entropy_threshold: 0.0
+  temperature: 0.4
+  top_k: 40
+  top_p: 0.95
+  cfg_scale: 0.0
+  frequency_penalty: 0.0
+  frequency_deficit: 0.0
+  adjacency_penalty: "2.0,3,0.5"
+  adjacency_exempt_syntax: true
+  frequency_allowance: null
+  cut_at_eos: true

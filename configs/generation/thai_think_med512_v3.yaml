@@ -1,0 +1,13 @@
+# Generation config for Medium v3 (12L/768d, VQ 512d/dec6/4k6+8k6) conditional Thai-Thinking + EN + Code NCM
+
+model_config: ../../configs/train/thai_think_med512_v3_model.yaml
+checkpoint_dir: outputs/train/thai_think_med512_v3_model
+data_dir: data/thai_think_sft_512_r3_2s
+split: test
+
+samples: 10
+batch_size: 1
+seed: 1
+
+generation:
+  cut_at_eos: true

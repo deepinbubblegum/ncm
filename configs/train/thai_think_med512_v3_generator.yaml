@@ -1,0 +1,105 @@
+# Stage 3 Medium v3 (~100M params, 12L/768d, prefix=256, target=512) Conditional Thai-Thinking SFT
+# Initialize from Stage 2 v3 base generator using --init-from!
+
+data:
+  mode: conditional
+  dir: data/thai_think_sft_512_r3_2s
+  train_pairs: train_pairs.pt
+  val_pairs: val_pairs.pt
+
+tokenizer:
+  checkpoint_path: outputs/train/thai_en_code_med512_v3/tokenizer/tokenizer_best.pt
+
+vqvae:
+  in_vocab_size: 32768
+  context_length: 512
+  embed_dim: 512
+  n_layers: 8
+  compression_factor: 1
+  dropout: 0.1
+  use_qk_norm: true
+  pre_quant_groupnorm: 8
+  pre_quant_dropout: 0.0
+  enc_positional: false
+  dec_positional: true
+  dec_layers: 6
+  vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 8192, 8192, 8192, 8192, 8192, 8192]
+  vector_quantizer_config:
+    clss: multiscale_residual_vector_quantizer
+    decay: 0.95
+    epsilon: 1.0e-05
+    commitment_cost: 0.25
+    restart_threshold: 0.0
+    learned_l1_sampling: true
+    learned_l1_cascade: true
+    learned_l1_cascade_base: 4
+    learned_l1_cascade_norm: true
+    learned_l1_cascade_norm_final: true
+    learned_all_sampling: false
+    quant_resi:
+      enabled: true
+      ratio: 0.5
+      share_mode: 0
+      learnable_ratio: false
+    aux:
+      fine_drop:
+        prob_start: 0.0
+        prob: 0.0
+        anneal_steps: 0
+        min_keep: 1
+    levels:
+      use_manual_levels: true
+      manual_levels: [4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512]
+
+model:
+  n_layer: 12
+  n_head: 12
+  bias: true
+  dropout: 0.15
+  n_embd: 768
+  context_length: 768
+  prefix_len: 256
+  raw_token_prefix: true
+  prefix_eos_token_id: 0
+  prefix_pad_token_id: 1
+  vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 8192, 8192, 8192, 8192, 8192, 8192]
+  predict_level0: false
+  query_level0: true
+  l0_autoregressive: true
+  attn_pattern: block_diagonal
+  use_positional_encoding: true
+  use_level_encoding: true
+  use_rope: true
+  rope_base: 100000
+  use_qk_norm: true
+  use_flex_attention: false
+  post_upsample_conv:
+    enabled: true
+    kernel_size: 3
+  tie_heads_to_codebook: true
+  tie_heads_learn_scale: true
+  tie_heads_bias: true
+
+train:
+  out_dir: outputs/train/thai_think_med512_v3/generator
+  seed: 1337
+  batch_size: 8
+  grad_accum: 4
+  max_steps: 2500
+  lr: 1.5e-4
+  min_lr: 1.5e-5
+  warmup_steps: 200
+  weight_decay: 0.05
+  grad_clip: 1.0
+  level_loss_weights: [1.5, 1.3, 1.2, 1.1, 1.0, 1.0, 1.0, 1.0, 1.1, 1.2, 1.3, 1.5]
+  pad_span_loss_weight: 0.15
+  code_corruption_high: 0.1
+  code_corruption_skip_level0: true
+  ema_decay: 0.999
+  save_ema_as_default: true
+  amp: true
+  amp_dtype: bf16
+  log_every: 25
+  eval_every: 500
+  save_every: 1000
+  eval_batches: 4
