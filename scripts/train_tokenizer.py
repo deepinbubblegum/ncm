@@ -35,21 +35,25 @@ from utils.train_utils import (
 )
 
 
+import re
+
 _CODE_SYNTAX_CHARS = set("{}()[]:;.,=+-*/<>\"'\n\t ")
+_IDENT_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def build_code_syntax_weights(data_dir: Path, vocab_size: int, weight: float, device):
-    """Build per-token CE weight tensor boosting code punctuation/newline/indent tokens."""
-    if weight <= 1.0:
+def build_code_syntax_weights(data_dir: Path, vocab_size: int, weight: float, device, ident_weight: float = 1.0):
+    """Build per-token CE weight tensor boosting code syntax/indent tokens and optionally ASCII identifiers."""
+    if weight <= 1.0 and ident_weight <= 1.0:
         return None
     import pickle
     vocab_path = data_dir / f"bpe_vocab_{vocab_size}.pickle"
     if not vocab_path.is_file():
-        print(f"warning: {vocab_path} not found; disabling code_syntax_loss_weight")
+        print(f"warning: {vocab_path} not found; disabling code_syntax_loss_weight / code_ident_loss_weight")
         return None
     vocab = pickle.loads(vocab_path.read_bytes())
     w = torch.ones(int(vocab_size), dtype=torch.float32, device=device)
-    boosted = 0
+    boosted_syn = 0
+    boosted_id = 0
     for tid, raw in vocab.items():
         if not (0 <= int(tid) < int(vocab_size)):
             continue
@@ -57,10 +61,18 @@ def build_code_syntax_weights(data_dir: Path, vocab_size: int, weight: float, de
             s = raw.decode("utf-8", errors="ignore")
         except Exception:
             continue
-        if s and all(ch in _CODE_SYNTAX_CHARS for ch in s):
+        if not s:
+            continue
+        if weight > 1.0 and all(ch in _CODE_SYNTAX_CHARS for ch in s):
             w[int(tid)] = float(weight)
-            boosted += 1
-    print(f"code_syntax_loss_weight={weight}: boosted {boosted}/{vocab_size} syntax/indent tokens")
+            boosted_syn += 1
+        elif ident_weight > 1.0 and _IDENT_TOKEN_RE.match(s.strip()):
+            w[int(tid)] = float(ident_weight)
+            boosted_id += 1
+    msg = f"code_syntax_loss_weight={weight}: boosted {boosted_syn}/{vocab_size} syntax/indent tokens"
+    if ident_weight > 1.0:
+        msg += f" | code_ident_loss_weight={ident_weight}: boosted {boosted_id}/{vocab_size} ASCII identifier tokens"
+    print(msg)
     return w
 
 
@@ -122,7 +134,8 @@ def main():
 
     model = VQVAE(**OmegaConf.to_container(cfg.model, resolve=True)).to(device)
     syntax_w = float(cfg.train.get("code_syntax_loss_weight", 1.0) or 1.0)
-    ce_weight = build_code_syntax_weights(data_dir, int(cfg.model.in_vocab_size), syntax_w, device)
+    ident_w = float(cfg.train.get("code_ident_loss_weight", 1.0) or 1.0)
+    ce_weight = build_code_syntax_weights(data_dir, int(cfg.model.in_vocab_size), syntax_w, device, ident_weight=ident_w)
     use_scaler = device.type == "cuda" and bool(cfg.train.amp) and str(cfg.train.amp_dtype) == "fp16"
     adamw_kwargs = dict(lr=float(cfg.train.lr), betas=(0.9, 0.95), weight_decay=float(cfg.train.weight_decay))
     if device.type == "cuda" and not use_scaler:

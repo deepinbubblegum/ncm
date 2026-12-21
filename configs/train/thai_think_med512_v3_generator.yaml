@@ -21,6 +21,8 @@ vqvae:
   pre_quant_groupnorm: 8
   pre_quant_dropout: 0.0
   enc_positional: false
+  enc_conv_layers: 2
+  enc_conv_kernel: 3
   dec_positional: true
   dec_layers: 6
   vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 8192, 8192, 8192, 8192, 8192, 8192]

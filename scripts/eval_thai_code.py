@@ -54,16 +54,37 @@ DEFAULT_DOMAIN_PROBES = {
         "การพัฒนาโมเดลภาษาไทยที่คิดเป็นภาษาไทยเป็นหลักต้องเริ่มจากโทเคไนเซอร์ที่ไม่หั่นสระลอยและวรรณยุกต์ออกจากพยัญชนะ",
         "เมื่อระบบต้องแก้โจทย์ซับซ้อน เราควรวางแผนขั้นตอนเป็นภาษาไทยก่อนแล้วจึงตรวจสอบเงื่อนไขขอบเขตให้ครบถ้วน",
         "ปัญญาประดิษฐ์สมัยใหม่สามารถทำงานร่วมกับภาษาไทย ภาษาอังกฤษ และโค้ดโปรแกรมได้อย่างแม่นยำมากขึ้น",
+        "ถ้าซื้อดินสอห้าแท่งราคาแท่งละสิบสองบาท แล้วจ่ายธนบัตรหนึ่งร้อยบาท จะได้รับเงินทอนทั้งหมดสี่สิบบาท",
+        "การวัดผลโมเดลที่ดีควรแยกชุดฝึกกับชุดทดสอบออกจากกันอย่างเด็ดขาดเพื่อป้องกันข้อมูลรั่วไหล",
+        "ก่อนเขียนฟังก์ชันจัดการลิสต์ เราต้องตรวจสอบกรณีลิสต์ว่างและกรณีที่มีข้อมูลเพียงตัวเดียวเสมอ",
+        "ความเร็วในการอนุมานแบบขนานเป็นจุดเด่นสำคัญ แต่ยังต้องรักษาความถูกต้องของตัวอักษรและไวยากรณ์ด้วย",
+        "ประเทศไทยมีภูมิอากาศแบบร้อนชื้นซึ่งส่งผลต่อฤดูกาลเพาะปลูกและการกระจายตัวของปริมาณฝนในแต่ละภาค",
+        "การบันทึกจุดตรวจโมเดลทุกสองพันรอบช่วยให้กู้คืนงานได้ทันเวลาเมื่อระบบคลาวด์หยุดทำงานกะทันหัน",
+        "เมื่อเทียบผลลัพธ์ระหว่างสองวิธี เราควรใช้ชุดทดสอบขนาดใหญ่พอที่จะแยกความแตกต่างจริงออกจากความบังเอิญ",
     ],
     "english": [
         "Next-Concept Modeling generates text from coarse to fine by predicting discrete latent codes in parallel at every level.",
         "Careful evaluation should separate reconstruction quality, reasoning fidelity, and syntax correctness across domains.",
         "When conditioning on a long prompt, soft code expectations can preserve more semantic information than hard argmax.",
+        "Unit tests should cover both typical inputs and edge cases such as empty lists, zero values, and negative numbers.",
+        "A vector quantizer compresses continuous embeddings into a finite codebook, creating an upper bound on reconstruction.",
+        "Gradient accumulation lets smaller GPUs match the effective batch size of larger accelerators without running out of memory.",
+        "Group relative policy optimization improves pass rates by rewarding verifiable outcomes across diverse sampled rollouts.",
+        "Separating training and evaluation splits at the problem level prevents accidental leakage from repeated examples.",
+        "Balanced pretraining corpora improve rare token coverage for punctuation, indentation, and multi-word identifiers.",
+        "Evaluating both single-sample accuracy and best-of-k pass rate reveals whether a model lacks knowledge or sampling precision.",
     ],
     "code": [
         "def binary_search(arr, target):\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        if arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n",
         "def fibonacci(n: int) -> list[int]:\n    if n <= 0:\n        return []\n    seq = [0, 1]\n    while len(seq) < n:\n        seq.append(seq[-1] + seq[-2])\n    return seq[:n]\n",
         "class RunningMean:\n    def __init__(self):\n        self.total = 0.0\n        self.count = 0\n\n    def update(self, value: float) -> float:\n        self.total += value\n        self.count += 1\n        return self.total / self.count\n",
+        "def is_palindrome(text: str) -> bool:\n    cleaned = ''.join(ch.lower() for ch in text if ch.isalnum())\n    return cleaned == cleaned[::-1]\n",
+        "def merge_dicts(first: dict, second: dict) -> dict:\n    merged = dict(first)\n    for key, val in second.items():\n        merged[key] = merged.get(key, 0) + val\n    return merged\n",
+        "def chunk_list(items: list, size: int) -> list[list]:\n    if size <= 0:\n        raise ValueError('size must be positive')\n    return [items[i:i + size] for i in range(0, len(items), size)]\n",
+        "def flatten_matrix(matrix: list[list[int]]) -> list[int]:\n    out = []\n    for row in matrix:\n        for value in row:\n            out.append(value)\n    return out\n",
+        "def word_counts(sentence: str) -> dict[str, int]:\n    counts = {}\n    for word in sentence.lower().split():\n        counts[word] = counts.get(word, 0) + 1\n    return counts\n",
+        "def safe_divide(num: float, den: float, default: float = 0.0) -> float:\n    if den == 0:\n        return default\n    return num / den\n",
+        "def transpose(grid: list[list]) -> list[list]:\n    if not grid:\n        return []\n    return [[row[c] for row in grid] for c in range(len(grid[0]))]\n",
     ],
 }
 
@@ -534,6 +555,16 @@ def evaluate_pass1(benchmark_jsonl: Path, samples_jsonl: Path | None = None, *, 
     return res
 
 
+def _build_recon_problem(prob: dict) -> tuple[str, str]:
+    """Return `(reference_code, test_harness)` for either pass1 or HumanEval-TH JSONL schemas."""
+    if "canonical_solution" in prob and "test" in prob:
+        entry = str(prob.get("entry_point") or "")
+        ref_code = str(prob.get("prompt") or "") + str(prob.get("canonical_solution") or "")
+        harness = f"{prob['test']}\ncheck({entry})\n" if entry else str(prob["test"])
+        return ref_code, harness
+    return str(prob.get("reference") or ""), str(prob.get("tests") or "")
+
+
 def evaluate_tokenizer_recon_pass1(
     cfg_path: str,
     ckpt_path: str,
@@ -543,7 +574,7 @@ def evaluate_tokenizer_recon_pass1(
     *,
     timeout_s: float = 2.0,
 ) -> dict:
-    """Measure VQ-VAE upper-bound pass@1 by reconstructing ground-truth benchmark references."""
+    """Measure VQ-VAE upper-bound pass@1 by reconstructing ground-truth references (pass1 or HumanEval-TH)."""
     root = Path(__file__).resolve().parents[1]
     cfg = load_yaml(cfg_path)
     model_cfg = cfg.model if "vector_quantizer_config" in cfg.model else cfg.tokenizer.vqvae
@@ -566,7 +597,8 @@ def evaluate_tokenizer_recon_pass1(
     failures = []
     with torch.no_grad():
         for prob in probs:
-            ref_txt = f"{ans_s}\n```python\n{prob['reference']}\n```\n{ans_e}"
+            ref_code, harness = _build_recon_problem(prob)
+            ref_txt = f"{ans_s}\n```python\n{ref_code}\n```\n{ans_e}"
             ids = tok.encode(ref_txt)[:ctx_len]
             padded = ids + [pad_id] * max(0, ctx_len - len(ids))
             x = torch.tensor([padded], dtype=torch.long, device=device)
@@ -582,7 +614,7 @@ def evaluate_tokenizer_recon_pass1(
                 syntax_ok += 1
             except SyntaxError:
                 pass
-            ok, reason = _run_python_asserts(code, str(prob.get("tests", "")), timeout_s=timeout_s)
+            ok, reason = _run_python_asserts(code, harness, timeout_s=timeout_s)
             if ok:
                 passed += 1
             else:

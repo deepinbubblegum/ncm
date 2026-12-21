@@ -455,12 +455,27 @@ class TestThaiNCMTraining(unittest.TestCase):
 
     def test_build_code_syntax_weights(self):
         import pickle
+        from scripts.eval_thai_code import _build_recon_problem
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             vocab = {0: b"<|endoftext|>", 1: b"def", 2: b"(", 3: b"    ", 4: b"\n", 5: b"hello"}
             (d / "bpe_vocab_6.pickle").write_bytes(pickle.dumps(vocab))
             w = build_code_syntax_weights(d, 6, 2.0, torch.device("cpu"))
             self.assertEqual(w.tolist(), [1.0, 1.0, 2.0, 2.0, 2.0, 1.0])
+            w2 = build_code_syntax_weights(d, 6, 2.0, torch.device("cpu"), ident_weight=1.4)
+            self.assertAlmostEqual(w2[0].item(), 1.0, places=5)
+            self.assertAlmostEqual(w2[1].item(), 1.4, places=5)
+            self.assertAlmostEqual(w2[2].item(), 2.0, places=5)
+            self.assertAlmostEqual(w2[5].item(), 1.4, places=5)
+        ref_code, harness = _build_recon_problem({
+            "prompt": "def add(a, b):\n",
+            "canonical_solution": "    return a + b\n",
+            "test": "def check(c): assert c(2, 3) == 5",
+            "entry_point": "add",
+        })
+        self.assertIn("def add(a, b):", ref_code)
+        self.assertIn("return a + b", ref_code)
+        self.assertIn("check(add)", harness)
 
     def test_ema_warmup_and_legacy_load(self):
         lin = torch.nn.Linear(4, 2)
