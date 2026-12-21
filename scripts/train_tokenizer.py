@@ -25,6 +25,7 @@ from utils.train_utils import (
     load_checkpoint,
     load_yaml,
     resolve_path,
+    resolve_special_token_ids,
     sample_batch,
     save_checkpoint,
     prune_step_checkpoints,
@@ -153,6 +154,9 @@ def main():
     for step in range(start_step, total_steps):
         lr = cosine_lr(step, total_steps, float(cfg.train.lr), float(cfg.train.min_lr), int(cfg.train.warmup_steps))
         set_lr(optimizer, lr)
+        # Keep fine_drop annealing keyed to optimizer step (not micro-batch count) so L4/A100/G4 match.
+        if hasattr(model.vq, "_fd_step"):
+            model.vq._fd_step.fill_(step)
 
         per_level_util = []
         global_util = 0.0
@@ -230,8 +234,9 @@ def main():
             print(f"saved {ckpt_path}")
 
     try:
+        _, pad_id = resolve_special_token_ids(data_dir, cfg)
         unigram = compute_level0_unigram(model, train_data, int(cfg.train.batch_size), int(cfg.model.context_length), device, num_batches=min(64, max(8, int(cfg.train.eval_batches))))
-        token_unigram = compute_token_unigram(train_data, int(cfg.model.in_vocab_size))
+        token_unigram = compute_token_unigram(train_data, int(cfg.model.in_vocab_size), ignore_ids=(int(pad_id),))
         torch.save(
             {
                 "level0_unigram": unigram.cpu(),

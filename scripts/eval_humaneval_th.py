@@ -64,7 +64,9 @@ def score_humaneval_th(bench_jsonl: Path, samples_jsonl: Path | None, *, verify_
             if not ln:
                 continue
             obj = json.loads(ln)
-            by_idx[int(obj.get("dataset_index", i))] = str(obj.get("output", ""))
+            idx = int(obj.get("dataset_index", i))
+            if idx not in by_idx:
+                by_idx[idx] = str(obj.get("output", ""))
 
     passed = 0
     failures = []
