@@ -1,0 +1,277 @@
+"""Train the lightweight CausalTokenRefiner (~1.8M params) on top of a frozen VQ-VAE.
+
+Fixes NCM's parallel token-doubling artifact (`== ==`, `word word`, `sorted(sortedxs)`)
+by training a zero-init causal residual refiner conditioned on preceding tokens (with
+explicit self-duplication & neighbor corruption simulating NCM parallel sampling errors)
+while reusing frozen `vqvae.encoder.wte` and `vqvae.decoder.output_layer`.
+
+Example (~3-5 min on RTX 3060 or L4/A100):
+  python scripts/train_token_refiner.py \
+      --tokenizer-config configs/train/thai_en_code_med512_tokenizer.yaml \
+      --tokenizer-ckpt outputs/med512_eval_local/tokenizer.pt \
+      --data-dir data/thai_en_code_mix_32k \
+      --out-ckpt outputs/token_refiner/token_refiner.pt \
+      --steps 1000 --device cuda
+"""
+
+from __future__ import annotations
+
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from omegaconf import OmegaConf
+
+from models.refiner import CausalTokenRefiner
+from models.vqvae import VQVAE
+from utils.train_utils import (
+    cosine_lr,
+    get_autocast,
+    get_device,
+    load_bin,
+    load_checkpoint,
+    load_conditional_pairs,
+    load_yaml,
+    resolve_path,
+    sample_batch,
+    save_checkpoint,
+    set_lr,
+    set_seed,
+)
+
+
+def corrupt_prev_tokens(
+    x: torch.Tensor,
+    vocab_size: int,
+    *,
+    p_dup: float = 0.15,
+    p_rand: float = 0.08,
+) -> torch.Tensor:
+    """Build noisy `prev_ids` (unshifted) simulating NCM parallel doubling & neighbor errors."""
+    noisy = x.clone()
+    B, T = x.shape
+    if p_dup > 0.0 and T > 1:
+        # Copy token `t` onto position `t-1` so teacher-forced shifted input sees `prev == gold[t]`!
+        dup_mask = torch.rand((B, T - 1), device=x.device) < float(p_dup)
+        noisy[:, :-1] = torch.where(dup_mask, x[:, 1:], noisy[:, :-1])
+    if p_rand > 0.0:
+        rand_mask = torch.rand((B, T), device=x.device) < float(p_rand)
+        rand_toks = torch.randint(0, int(vocab_size), (B, T), device=x.device, dtype=x.dtype)
+        noisy = torch.where(rand_mask, rand_toks, noisy)
+    return noisy
+
+
+@torch.no_grad()
+def evaluate_refiner(
+    vqvae: VQVAE,
+    refiner: CausalTokenRefiner,
+    val_bin,
+    ctx_len: int,
+    device,
+    *,
+    batch_size: int = 8,
+    n_batches: int = 6,
+    amp: bool = True,
+    amp_dtype: str = "bf16",
+    dup_rate: float = 0.15,
+) -> dict:
+    """Compare frozen VQ-VAE vs refiner (parallel 1-pass) on fixed general val.bin windows."""
+    refiner.eval()
+    n_windows = len(val_bin) // ctx_len
+    total_windows = min(n_windows, max(1, batch_size * n_batches))
+    stride = max(1, n_windows // total_windows)
+    indices = [min(i * stride, n_windows - 1) for i in range(total_windows)]
+
+    base_ce_sum = ref_ce_sum = base_ok = ref_ok = dup_base_ok = dup_ref_ok = dup_tot = n_toks = 0
+    for start in range(0, len(indices), batch_size):
+        chunk = indices[start : start + batch_size]
+        rows = [val_bin[idx * ctx_len : (idx + 1) * ctx_len] for idx in chunk]
+        if isinstance(rows[0], torch.Tensor):
+            x = torch.stack(rows, dim=0).to(device=device, dtype=torch.long)
+        else:
+            import numpy as np
+            x = torch.from_numpy(np.stack(rows, axis=0).astype("int64")).to(device=device, dtype=torch.long)
+        with get_autocast(device, amp, amp_dtype):
+            z = vqvae._encode_pre_quant(x)
+            z_q, *_ = vqvae.vq(z)
+            dec_h = vqvae.decoder.forward_hidden(z_q)
+            base_logits = vqvae.decoder.output_layer(dec_h)
+            base_pred = base_logits.argmax(dim=-1)
+            ref_logits = refiner.refine_parallel(
+                dec_h, base_logits, vqvae.encoder.wte, vqvae.decoder.output_layer, base_tokens=base_pred
+            )
+            ref_pred = ref_logits.argmax(dim=-1)
+            base_ce = F.cross_entropy(base_logits.reshape(-1, base_logits.size(-1)), x.reshape(-1), reduction="sum")
+            ref_ce = F.cross_entropy(ref_logits.reshape(-1, ref_logits.size(-1)), x.reshape(-1), reduction="sum")
+        base_ce_sum += float(base_ce.item())
+        ref_ce_sum += float(ref_ce.item())
+        base_ok += int((base_pred == x).sum().item())
+        ref_ok += int((ref_pred == x).sum().item())
+        # Track positions where base decoder itself doubled the previous token incorrectly.
+        if x.size(1) > 1:
+            base_dup_err = (base_pred[:, 1:] == base_pred[:, :-1]) & (x[:, 1:] != x[:, :-1])
+            dup_tot += int(base_dup_err.sum().item())
+            dup_base_ok += int(((base_pred[:, 1:] == x[:, 1:]) & base_dup_err).sum().item())
+            dup_ref_ok += int(((ref_pred[:, 1:] == x[:, 1:]) & base_dup_err).sum().item())
+        n_toks += int(x.numel())
+
+    refiner.train()
+    return {
+        "base_ce": round(base_ce_sum / max(n_toks, 1), 4),
+        "ref_ce": round(ref_ce_sum / max(n_toks, 1), 4),
+        "base_acc": round(base_ok / max(n_toks, 1), 4),
+        "ref_acc": round(ref_ok / max(n_toks, 1), 4),
+        "dup_err_count": dup_tot,
+        "dup_err_fixed": dup_ref_ok - dup_base_ok,
+        "gate": round(float(refiner.gate.item()), 4),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tokenizer-config", required=True)
+    ap.add_argument("--tokenizer-ckpt", required=True)
+    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--sft-dir", default=None, help="Optional SFT dir with train_pairs.pt to mix in")
+    ap.add_argument("--out-ckpt", default="outputs/token_refiner/token_refiner.pt")
+    ap.add_argument("--d-model", type=int, default=256)
+    ap.add_argument("--n-layer", type=int, default=2)
+    ap.add_argument("--n-head", type=int, default=4)
+    ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--grad-accum", type=int, default=2)
+    ap.add_argument("--steps", type=int, default=1000)
+    ap.add_argument("--lr", type=float, default=5.0e-4)
+    ap.add_argument("--min-lr", type=float, default=5.0e-5)
+    ap.add_argument("--warmup-steps", type=int, default=50)
+    ap.add_argument("--p-dup", type=float, default=0.15)
+    ap.add_argument("--p-rand", type=float, default=0.08)
+    ap.add_argument("--pad-id", type=int, default=1)
+    ap.add_argument("--pad-loss-weight", type=float, default=0.15)
+    ap.add_argument("--sft-mix-ratio", type=float, default=0.25)
+    ap.add_argument("--log-every", type=int, default=50)
+    ap.add_argument("--eval-every", type=int, default=200)
+    ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--amp-dtype", default="bf16")
+    ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument("--device", default=None)
+    args = ap.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    set_seed(args.seed)
+    device = get_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    cfg = load_yaml(args.tokenizer_config)
+    model_cfg = cfg.model if "vector_quantizer_config" in cfg.model else cfg.tokenizer.vqvae
+    vqvae = VQVAE(**OmegaConf.to_container(model_cfg, resolve=True)).to(device).eval()
+    load_checkpoint(resolve_path(root, args.tokenizer_ckpt), model=vqvae, map_location=device, strict=True)
+    for p in vqvae.parameters():
+        p.requires_grad = False
+
+    ctx_len = int(model_cfg.context_length)
+    vocab_size = int(model_cfg.in_vocab_size)
+    hidden_dim = int(model_cfg.embed_dim)
+
+    refiner = CausalTokenRefiner(
+        hidden_dim=hidden_dim,
+        d_model=args.d_model,
+        n_layer=args.n_layer,
+        n_head=args.n_head,
+        context_length=ctx_len,
+        dropout=args.dropout,
+    ).to(device)
+    n_params = sum(p.numel() for p in refiner.parameters())
+    print(f"CausalTokenRefiner trainable params: {n_params/1e6:.2f}M (reuses frozen wte & output_layer)")
+
+    data_dir = resolve_path(root, args.data_dir)
+    train_bin = load_bin(data_dir / "train.bin", "uint16", device=device)
+    val_bin = load_bin(data_dir / "val.bin", "uint16", device=device)
+    sft_targets = None
+    if args.sft_dir:
+        sft_path = resolve_path(root, args.sft_dir) / "train_pairs.pt"
+        if sft_path.is_file():
+            sft_targets = load_conditional_pairs(sft_path)["target_ids"]
+            print(f"Mixing SFT targets: {len(sft_targets)} rows (ratio={args.sft_mix_ratio})")
+
+    ce_weight = torch.ones(vocab_size, dtype=torch.float32, device=device)
+    if 0 <= args.pad_id < vocab_size:
+        ce_weight[args.pad_id] = float(args.pad_loss_weight)
+
+    adamw_kwargs = dict(lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+    if device.type == "cuda":
+        adamw_kwargs["fused"] = True
+    optimizer = torch.optim.AdamW(refiner.parameters(), **adamw_kwargs)
+
+    before = evaluate_refiner(vqvae, refiner, val_bin, ctx_len, device, amp=args.amp, amp_dtype=args.amp_dtype)
+    print(f"BEFORE refiner: {before}")
+    best_ce = before["ref_ce"]
+    out_path = resolve_path(root, args.out_ckpt)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    best_rep = {"step": 0, **before}
+    save_checkpoint(out_path, refiner, optimizer=None, step=0, extra={"refiner_config": refiner.get_config(), "eval": best_rep})
+
+    bs_sft = max(1, min(args.batch_size - 1, int(round(args.batch_size * args.sft_mix_ratio)))) if (sft_targets is not None and args.batch_size > 1) else 0
+    bs_gen = args.batch_size - bs_sft
+
+    refiner.train()
+    running = 0.0
+    history = []
+    for step in range(args.steps):
+        lr = cosine_lr(step, args.steps, args.lr, args.min_lr, args.warmup_steps)
+        set_lr(optimizer, lr)
+        optimizer.zero_grad(set_to_none=True)
+        for _ in range(args.grad_accum):
+            parts = []
+            if bs_sft > 0 and sft_targets is not None:
+                idx = torch.randint(0, len(sft_targets), (bs_sft,))
+                parts.append(sft_targets[idx].to(device=device, dtype=torch.long))
+            if bs_gen > 0:
+                parts.append(sample_batch(train_bin, bs_gen, ctx_len, device))
+            x = torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
+            with torch.no_grad():
+                z = vqvae._encode_pre_quant(x)
+                z_q, *_ = vqvae.vq(z)
+                dec_h = vqvae.decoder.forward_hidden(z_q)
+                base_logits = vqvae.decoder.output_layer(dec_h)
+            prev_noisy = corrupt_prev_tokens(x, vocab_size, p_dup=args.p_dup, p_rand=args.p_rand)
+            with get_autocast(device, args.amp, args.amp_dtype):
+                refined = refiner(dec_h, base_logits, prev_noisy, vqvae.encoder.wte, vqvae.decoder.output_layer, has_bos=False)
+                loss = F.cross_entropy(refined.reshape(-1, vocab_size), x.reshape(-1), weight=ce_weight) / args.grad_accum
+            loss.backward()
+            running += float(loss.item())
+        torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0)
+        optimizer.step()
+
+        if (step + 1) % args.log_every == 0 or step == 0:
+            denom = args.log_every if (step + 1) % args.log_every == 0 else 1
+            print(f"refiner {step+1}/{args.steps} lr={lr:.6g} loss={running/denom:.4f} gate={float(refiner.gate.item()):.4f}")
+            running = 0.0
+
+        if (step + 1) % args.eval_every == 0 or step + 1 == args.steps:
+            rep = evaluate_refiner(vqvae, refiner, val_bin, ctx_len, device, amp=args.amp, amp_dtype=args.amp_dtype)
+            mark = ""
+            if rep["ref_ce"] < best_ce:
+                best_ce = rep["ref_ce"]
+                best_rep = {"step": step + 1, **rep}
+                save_checkpoint(out_path, refiner, optimizer=None, step=step, extra={"refiner_config": refiner.get_config(), "eval": best_rep})
+                mark = " *NEW BEST*"
+            print(f"  eval step {step+1}: base_ce={rep['base_ce']:.4f}->ref_ce={rep['ref_ce']:.4f} acc={rep['base_acc']:.4f}->{rep['ref_acc']:.4f} dup_fixed={rep['dup_err_fixed']}/{rep['dup_err_count']} gate={rep['gate']:.4f}{mark}")
+            history.append({"step": step + 1, **rep})
+
+    eval_path = out_path.with_name("refiner_eval.json")
+    eval_path.write_text(json.dumps({"before": before, "best": best_rep, "history": history}, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"BEST refiner (step {best_rep['step']}): base_ce={best_rep['base_ce']:.4f} -> ref_ce={best_rep['ref_ce']:.4f}, acc={best_rep['base_acc']:.4f} -> {best_rep['ref_acc']:.4f}, dup_fixed={best_rep['dup_err_fixed']}/{best_rep['dup_err_count']}")
+    print(f"saved {out_path} and {eval_path}")
+
+
+if __name__ == "__main__":
+    main()

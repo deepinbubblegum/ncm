@@ -618,6 +618,47 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertFalse(_is_valid_python_def("```python\nprint(1 + 2)\n```"))
         self.assertFalse(_is_valid_python_def("```python\ndef bad(:\n    return 1\n```"))
 
+    def test_pad_aware_content_loss_and_causal_token_refiner(self):
+        from models.refiner import CausalTokenRefiner
+        from scripts.train_generator import build_per_level_content_weights
+        from scripts.train_token_refiner import corrupt_prev_tokens
+
+        # Pad-aware content weights: active/EOS spans = 1.0, pure-pad spans = 0.15.
+        target_x = torch.tensor([[5, 6, 7, 0, 1, 1, 1, 1]], dtype=torch.long)
+        slices = [(0, 0, 2, 16), (1, 2, 6, 16)]
+        ws = build_per_level_content_weights(target_x, 1, slices, 0.15, torch.device("cpu"), torch.float32)
+        self.assertTrue(torch.allclose(ws[0], torch.tensor([[1.0, 0.15]]), atol=1e-6))
+        self.assertTrue(torch.allclose(ws[1], torch.tensor([[1.0, 1.0, 0.15, 0.15]]), atol=1e-6))
+
+        # CausalTokenRefiner: exact identity at init, zero future leakage, and parallel/causal shapes.
+        wte = torch.nn.Embedding(32, 16)
+        out_head = torch.nn.Linear(16, 32, bias=False)
+        ref = CausalTokenRefiner(hidden_dim=16, d_model=16, n_layer=2, n_head=2, context_length=12, dropout=0.0).eval()
+        dec_h = torch.randn(2, 8, 16)
+        base_logits = out_head(dec_h)
+        ids = torch.randint(0, 32, (2, 8))
+        out0 = ref(dec_h, base_logits, ids, wte, out_head, has_bos=False)
+        self.assertTrue(torch.allclose(out0, base_logits, atol=1e-6))
+
+        # Activate residual and check strict causality (mutating token at pos 5 cannot affect pos <= 5).
+        with torch.no_grad():
+            torch.nn.init.normal_(ref.out_proj.weight, std=0.2)
+            ref.gate.fill_(1.0)
+        ids2 = ids.clone()
+        ids2[:, 5] = (ids2[:, 5] + 1) % 32
+        r1 = ref(dec_h, base_logits, ids, wte, out_head, has_bos=False)
+        r2 = ref(dec_h, base_logits, ids2, wte, out_head, has_bos=False)
+        self.assertTrue(torch.allclose(r1[:, :6, :], r2[:, :6, :], atol=1e-5))
+        self.assertGreater((r1[:, 6:, :] - r2[:, 6:, :]).abs().max().item(), 1e-4)
+
+        # Parallel & causal inference shapes + duplicate corruption helper.
+        p_logits = ref.refine_parallel(dec_h, base_logits, wte, out_head)
+        self.assertEqual(p_logits.shape, base_logits.shape)
+        c_ids = ref.refine_causal(dec_h, base_logits, wte, out_head)
+        self.assertEqual(c_ids.shape, (2, 8))
+        noisy = corrupt_prev_tokens(ids, 32, p_dup=1.0, p_rand=0.0)
+        self.assertTrue(torch.equal(noisy[:, :-1], ids[:, 1:]))
+
 
 if __name__ == "__main__":
     unittest.main()

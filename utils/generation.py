@@ -172,7 +172,18 @@ class Generator:
                 print(f"warning: torch.compile disabled due to: {e}")
                 options.compile = False
         self.pick_tokens = picker if exempt_mask is not None else fuse_token_picker(picker, frequency, deficit, adjacency, self.allowance)
-        use_graphs = bool(getattr(options, "cuda_graphs", False)) and is_cuda and compiled
+        self.refiner = None
+        self.refiner_mode = str(settings.get('refiner_mode', 'parallel'))
+        ref_spec = settings.get('refiner_checkpoint')
+        if ref_spec:
+            from models.refiner import CausalTokenRefiner
+            ref_path = self.checkpoint_dir / str(ref_spec) if not Path(str(ref_spec)).is_absolute() else Path(str(ref_spec))
+            rckpt = torch.load(ref_path, map_location='cpu', weights_only=False)
+            rcfg = rckpt['refiner_config']
+            self.refiner = CausalTokenRefiner(**rcfg).to(self.device).eval()
+            self.refiner.load_state_dict(strip_orig_mod_prefix(rckpt['model']), strict=True)
+            print(f"loaded CausalTokenRefiner from {ref_path} (mode={self.refiner_mode}, gate={float(self.refiner.gate.item()):.4f})")
+        use_graphs = bool(getattr(options, "cuda_graphs", False)) and is_cuda and compiled and (self.refiner is None)
         if bool(getattr(options, "cuda_graphs", False)) and is_cuda and not compiled:
             print("warning: disabling CUDA graphs because compile is disabled/unavailable")
         self.generate_tokens = CUDAGraphRunner(self._generate) if use_graphs else self._generate
@@ -185,7 +196,18 @@ class Generator:
         with self.autocast():
             _, latent = self.model.generate(initial_codes, prefix, **self.sampling)
             final_latent = latent[:, -1] if self.trajectory else latent
-            tokens = self.pick_tokens(self.decoder(final_latent))
+            if self.refiner is not None:
+                codec = self.tokenizer.vqvae
+                dec_h = codec.decoder.forward_hidden(final_latent)
+                base_logits = codec.decoder.output_layer(dec_h)
+                if self.refiner_mode == 'causal':
+                    tokens = self.refiner.refine_causal(dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer)
+                else:
+                    base_tok = self.pick_tokens(base_logits)
+                    ref_logits = self.refiner.refine_parallel(dec_h, base_logits, codec.encoder.wte, codec.decoder.output_layer, base_tokens=base_tok)
+                    tokens = self.pick_tokens(ref_logits)
+            else:
+                tokens = self.pick_tokens(self.decoder(final_latent))
         return (tokens, latent) if self.trajectory else tokens
 
     def decode(self, ids, *, cut_at_eos=None):

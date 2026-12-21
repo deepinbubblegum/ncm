@@ -92,7 +92,8 @@ train:
   warmup_steps: 250
   weight_decay: 0.05
   grad_clip: 1.0
-  level_loss_weights: [2.0, 1.6, 1.3, 1.1, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  level_loss_weights: [1.5, 1.3, 1.2, 1.1, 1.0, 1.0, 1.0, 1.0, 1.1, 1.2, 1.3, 1.5]
+  pad_span_loss_weight: 0.15
   code_corruption_high: 0.1
   code_corruption_skip_level0: true
   ema_decay: 0.999

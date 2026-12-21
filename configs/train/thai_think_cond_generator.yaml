@@ -96,6 +96,7 @@ train:
   grad_clip: 1.0
   # Emphasize coarse concept levels that govern Thai reasoning structure.
   level_loss_weights: [2.0, 1.5, 1.2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  pad_span_loss_weight: 0.15
   code_corruption_high: 0.1
   code_corruption_skip_level0: true
   ema_decay: 0.999

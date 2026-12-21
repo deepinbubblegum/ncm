@@ -124,6 +124,26 @@ def _encode_prefix_embeddings(model, vqvae, prefix_tokens, cfg):
     return vqvae.encode_z(prefix_tokens)[:, : int(cfg.model.prefix_len), :]
 
 
+def build_per_level_content_weights(
+    target_x: torch.Tensor,
+    pad_id: int,
+    level_slices: list[tuple[int, int, int, int]],
+    pad_span_weight: float,
+    device,
+    dtype,
+) -> list[torch.Tensor]:
+    """Build per-level [B, l_k] loss weights: 1.0 on active/EOS spans, pad_span_weight on pure-pad spans."""
+    active = (target_x != int(pad_id)).to(device=device, dtype=torch.float32).unsqueeze(1)  # [B, 1, T]
+    psw = float(pad_span_weight)
+    out = []
+    for _, start, end, _ in level_slices:
+        lvl_len = int(end - start)
+        pooled = F.adaptive_max_pool1d(active, lvl_len).squeeze(1)  # [B, l_k]
+        w = (pooled + (1.0 - pooled) * psw).to(dtype=dtype)
+        out.append(w)
+    return out
+
+
 def compute_loss(
     model,
     target_x,
@@ -132,6 +152,7 @@ def compute_loss(
     prefix_tokens=None,
     prefix_pad_mask=None,
     eos_token_id: int = 0,
+    pad_token_id: int | None = None,
     layout=None,
     return_per_level: bool = False,
     training: bool = True,
@@ -205,11 +226,19 @@ def compute_loss(
 
     label_smoothing = float(getattr(cfg.train, "label_smoothing", 0.0) or 0.0)
     level_weights = get_level_weights(cfg, level_slices, logits.device, torch.float32)
+    pad_span_weight = float(getattr(cfg.train, "pad_span_loss_weight", 1.0) or 1.0)
+    use_pad_weights = (pad_token_id is not None) and (pad_span_weight < 1.0)
+    content_weights = (
+        build_per_level_content_weights(target_x, pad_token_id, level_slices, pad_span_weight, logits.device, torch.float32)
+        if use_pad_weights
+        else None
+    )
 
     # Fast path when uniform vocab, unweighted, and per-level stats aren't requested.
     if (
         not return_per_level
         and level_weights is None
+        and content_weights is None
         and len(set(vocab_sizes)) == 1
     ):
         vs = vocab_sizes[0]
@@ -223,11 +252,21 @@ def compute_loss(
     total_weighted = logits.new_zeros((), dtype=torch.float32)
     weight_sum = logits.new_zeros((), dtype=torch.float32)
     for k, (_, start, end, vs) in enumerate(level_slices):
-        li = F.cross_entropy(
-            logits[:, start:end, :vs].reshape(-1, vs),
-            targets[:, start:end].reshape(-1),
-            label_smoothing=label_smoothing,
-        )
+        if content_weights is not None:
+            cw = content_weights[k]
+            tok_ce = F.cross_entropy(
+                logits[:, start:end, :vs].reshape(-1, vs),
+                targets[:, start:end].reshape(-1),
+                label_smoothing=label_smoothing,
+                reduction="none",
+            ).reshape(B, end - start)
+            li = (tok_ce.float() * cw).sum() / cw.sum().clamp_min(1.0)
+        else:
+            li = F.cross_entropy(
+                logits[:, start:end, :vs].reshape(-1, vs),
+                targets[:, start:end].reshape(-1),
+                label_smoothing=label_smoothing,
+            )
         per_level_losses.append(li)
         n_pos = float(end - start)
         w = (level_weights[k] if level_weights is not None else 1.0) * n_pos
@@ -260,6 +299,7 @@ def estimate_loss(model, val_data, cfg, device, *, data_mode="unconditional", eo
                 prefix_tokens=prefix,
                 prefix_pad_mask=pad_mask,
                 eos_token_id=eos_token_id,
+                pad_token_id=pad_id if data_mode == "conditional" else None,
                 layout=layout,
                 return_per_level=True,
                 training=False,
@@ -530,6 +570,7 @@ def main():
                     prefix_tokens=prefix,
                     prefix_pad_mask=pad_mask,
                     eos_token_id=eos_id,
+                    pad_token_id=pad_id if data_mode == "conditional" else None,
                     layout=layout,
                     training=True,
                     forward_model=forward_model,
