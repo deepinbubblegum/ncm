@@ -659,6 +659,79 @@ class TestThaiNCMTraining(unittest.TestCase):
         noisy = corrupt_prev_tokens(ids, 32, p_dup=1.0, p_rand=0.0)
         self.assertTrue(torch.equal(noisy[:, :-1], ids[:, 1:]))
 
+    def test_two_stage_think_as_prefix_zero_leakage_and_helpers(self):
+        import json, pickle, subprocess, sys, tempfile
+        from pathlib import Path
+        from scripts.prepare_sft_data import pack_think_prefix_ids
+        from scripts.generate_two_stage import extract_answer_body, extract_think_body, format_combined_output
+
+        # pack_think_prefix_ids always preserves prompt_ids and think_close_ids.
+        packed = pack_think_prefix_ids([10, 11], [2], [99] * 50, [3], prefix_len=10)
+        self.assertEqual(len(packed), 10)
+        self.assertEqual(packed[:3], [10, 11, 2])
+        self.assertEqual(packed[-1], 3)
+
+        self.assertEqual(extract_think_body("<|think|>\nคิดภาษาไทย\n<|/think|>"), "คิดภาษาไทย")
+        self.assertEqual(extract_answer_body("<|answer|>\ndef f(): return 1\n<|/answer|>"), "def f(): return 1")
+        st = {"think_start": "<|think|>", "think_end": "<|/think|>", "answer_start": "<|answer|>", "answer_end": "<|/answer|>"}
+        comb = format_combined_output("คิด", "def f(): pass", st, "two_stage")
+        self.assertIn("<|think|>\nคิด\n<|/think|>\n<|answer|>\ndef f(): pass\n<|/answer|>", comb)
+        dir_out = format_combined_output("คิด", "def f(): pass", st, "direct")
+        self.assertNotIn("<|think|>", dir_out)
+
+        # Problem-level split guarantees a problem's Think pass and Answer pass never split across train & val.
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            tok_dir = td / "tok"
+            tok_dir.mkdir()
+            special = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>", **THINK_SPECIAL_TOKENS}
+            vocab = {i: s.encode("utf-8") for i, s in enumerate(special.values())}
+            existing = set(vocab.values())
+            for b in range(256):
+                if bytes([b]) not in existing:
+                    vocab[len(vocab)] = bytes([b])
+            (tok_dir / f"bpe_vocab_{len(vocab)}.pickle").write_bytes(pickle.dumps(vocab))
+            (tok_dir / f"bpe_merges_{len(vocab)}.pickle").write_bytes(pickle.dumps([]))
+            (tok_dir / "meta.json").write_text(json.dumps({
+                "pretokenizer": "thai_code_v2",
+                "special_tokens": special,
+                "vocab_size": len(vocab),
+            }), encoding="utf-8")
+
+            src = td / "src.jsonl"
+            rows = [
+                {"prompt": f"prob_{i}", "think": f"คิด_{i}", "answer": f"ans_{i}"}
+                for i in range(8)
+            ] + [
+                {"prompt": f"direct_{i}", "think": "", "answer": f"d_{i}"}
+                for i in range(2)
+            ]
+            src.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+            out_dir = td / "out"
+            subprocess.run([
+                sys.executable, "scripts/prepare_sft_data.py",
+                "--input-jsonl", str(src),
+                "--tokenizer-dir", str(tok_dir),
+                "--vocab-size", str(len(vocab)),
+                "--out-dir", str(out_dir),
+                "--prefix-len", "64", "--target-len", "64",
+                "--val-ratio", "0.2", "--two-stage",
+            ], check=True, capture_output=True, text=True)
+
+            meta = json.loads((out_dir / "sft_meta.json").read_text(encoding="utf-8"))
+            self.assertTrue(meta["two_stage"])
+            self.assertEqual(meta["stage_counts"], {"think": 8, "answer": 8, "direct": 2})
+
+            # Verify no problem ID appears in both train and val prompts!
+            val_prompts = pickle.loads((out_dir / "test_prompts.pickle").read_bytes())
+            val_probs = {f"prob_{i}" for i in range(8) if any(f"prob_{i}" in p for p in val_prompts)}
+            tr_ids = torch.load(out_dir / "train_pairs.pt", weights_only=True)["prefix_ids"]
+            # Check val has BOTH think & answer rows for every held-out `prob_i`!
+            for pid in val_probs:
+                matching = [p for p in val_prompts if pid in p]
+                self.assertEqual(len(matching), 2, f"Expected both Think & Answer passes in val for {pid}, got {matching}")
+            self.assertGreater(len(tr_ids), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

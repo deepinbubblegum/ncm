@@ -174,6 +174,42 @@ def _format_pair(prompt: str, think: str, answer: str, special_tokens: dict[str,
     return prefix_txt, target_txt, think
 
 
+def _format_two_stage_pairs(prompt: str, think: str, answer: str, special_tokens: dict[str, str]) -> list[tuple[str, str, str]]:
+    """Build 2-Stage Think-as-Prefix pairs (Think pass + Answer-conditioned-on-Think pass)."""
+    user_tok = special_tokens.get("user_token", "")
+    asst_tok = special_tokens.get("assistant_token", "")
+    think_s = special_tokens.get("think_start", "<think>")
+    think_e = special_tokens.get("think_end", "</think>")
+    ans_s = special_tokens.get("answer_start", "")
+    ans_e = special_tokens.get("answer_end", "")
+
+    base_prefix = f"{user_tok}{prompt}{asst_tok}" if (user_tok and asst_tok) else prompt
+    ans_target = f"{ans_s}\n{answer}\n{ans_e}" if (ans_s and ans_e) else answer
+    if think:
+        think_block = f"{think_s}\n{think}\n{think_e}"
+        think_prefix_txt = f"{base_prefix}\n{think_block}"
+        return [
+            (base_prefix, think_block, "think"),
+            (think_prefix_txt, ans_target, "answer"),
+        ]
+    return [(base_prefix, ans_target, "direct")]
+
+
+def pack_think_prefix_ids(
+    prompt_ids: list[int],
+    think_open_ids: list[int],
+    think_body_ids: list[int],
+    think_close_ids: list[int],
+    prefix_len: int,
+) -> list[int]:
+    """Pack `<|user|>prompt<|assistant|><|think|>body<|/think|>` into `prefix_len`, preserving prompt & close tag."""
+    fixed = len(prompt_ids) + len(think_open_ids) + len(think_close_ids)
+    if fixed >= prefix_len:
+        return (prompt_ids + think_open_ids + think_close_ids)[:prefix_len]
+    budget = prefix_len - fixed
+    return prompt_ids + think_open_ids + think_body_ids[:budget] + think_close_ids
+
+
 def _load_tokenizer(tok_dir: Path, vocab_size: int | None):
     meta_path = tok_dir / "meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
@@ -271,6 +307,8 @@ def main():
                     help="Drop examples whose prompt exceeds prefix_len tokens")
     ap.add_argument("--require-valid-python-def", action="store_true",
                     help="Filter --hf-code-dataset to keep only AST-valid Python function definitions (`def ...`)")
+    ap.add_argument("--two-stage", action="store_true",
+                    help="Emit 2-Stage Think-as-Prefix pairs (Think pass + Answer conditioned on completed Think)")
     ap.add_argument("--seed", type=int, default=1337)
     args = ap.parse_args()
 
@@ -315,7 +353,7 @@ def main():
         for row in ds:
             yield dict(row), False
 
-    encoded: list[tuple[list[int], list[int], str, str]] = []
+    encoded: list[list[tuple[list[int], list[int], str, str, str]]] = []
     dropped_empty = 0
     dropped_thai_ratio = 0
     dropped_long = 0
@@ -327,6 +365,44 @@ def main():
     thai_code_count = 0
     local_code_count = 0
 
+    think_s_str = tok.special_tokens.get("think_start", "<think>")
+    think_e_str = tok.special_tokens.get("think_end", "</think>")
+    think_open_ids = encode_fast(f"\n{think_s_str}\n")
+    think_close_ids = encode_fast(f"\n{think_e_str}")
+
+    def _encode_group(prompt: str, think: str, answer: str) -> list[tuple[list[int], list[int], str, str, str]] | None:
+        nonlocal dropped_long_prompt, dropped_long
+        if not args.two_stage:
+            prefix_txt, target_txt, _ = _format_pair(prompt, think, answer, tok.special_tokens)
+            p_ids = encode_fast(prefix_txt)
+            t_ids = encode_fast(target_txt)
+            if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
+                dropped_long_prompt += 1
+                return None
+            if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
+                dropped_long += 1
+                return None
+            return [(p_ids, t_ids, prefix_txt, target_txt, "single")]
+
+        raw_pairs = _format_two_stage_pairs(prompt, think, answer, tok.special_tokens)
+        group = []
+        base_p_ids = encode_fast(raw_pairs[0][0])
+        if args.drop_truncated_prompts and len(base_p_ids) > args.prefix_len:
+            dropped_long_prompt += 1
+            return None
+        for prefix_txt, target_txt, stage in raw_pairs:
+            if stage == "answer":
+                t_body_ids = encode_fast(think)
+                p_ids = pack_think_prefix_ids(base_p_ids, think_open_ids, t_body_ids, think_close_ids, args.prefix_len)
+            else:
+                p_ids = base_p_ids
+            t_ids = encode_fast(target_txt)
+            if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
+                dropped_long += 1
+                return None
+            group.append((p_ids, t_ids, prefix_txt, target_txt, stage))
+        return group
+
     for rec, check_thai in iter_records():
         prompt, think, answer = _extract_fields(rec)
         if not prompt or not answer:
@@ -337,18 +413,12 @@ def main():
             if ratio < args.min_thai_thought_ratio:
                 dropped_thai_ratio += 1
                 continue
-        prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
-        p_ids = encode_fast(prefix_txt)
-        t_ids = encode_fast(target_txt)
-        if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
-            dropped_long_prompt += 1
+        grp = _encode_group(prompt, think, answer)
+        if grp is None:
             continue
-        if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
-            dropped_long += 1
-            continue
-        if raw_think:
-            thought_ratios.append(_thai_char_ratio(raw_think))
-        encoded.append((p_ids, t_ids, prefix_txt, target_txt))
+        if think:
+            thought_ratios.append(_thai_char_ratio(think))
+        encoded.append(grp)
         primary_count += 1
         if args.max_samples and primary_count >= args.max_samples:
             break
@@ -361,16 +431,10 @@ def main():
         if args.require_valid_python_def and not _is_valid_python_def(answer):
             dropped_non_def += 1
             continue
-        prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
-        p_ids = encode_fast(prefix_txt)
-        t_ids = encode_fast(target_txt)
-        if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
-            dropped_long_prompt += 1
+        grp = _encode_group(prompt, think, answer)
+        if grp is None:
             continue
-        if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
-            dropped_long += 1
-            continue
-        encoded.append((p_ids, t_ids, prefix_txt, target_txt))
+        encoded.append(grp)
         code_count += 1
         if code_count >= args.max_code_samples:
             break
@@ -380,21 +444,15 @@ def main():
         if not prompt or not answer:
             dropped_empty += 1
             continue
-        prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
-        p_ids = encode_fast(prefix_txt)
-        t_ids = encode_fast(target_txt)
-        if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
-            dropped_long_prompt += 1
+        grp = _encode_group(prompt, think, answer)
+        if grp is None:
             continue
-        if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
-            dropped_long += 1
-            continue
-        encoded.append((p_ids, t_ids, prefix_txt, target_txt))
+        encoded.append(grp)
         thai_code_count += 1
         if thai_code_count >= args.max_thai_code_samples:
             break
 
-    local_unique: list[tuple[list[int], list[int], str, str]] = []
+    local_unique: list[list[tuple[list[int], list[int], str, str, str]]] = []
     local_unique_ratios: list[float] = []
     if args.thai_code_local_jsonl:
         local_path = Path(args.thai_code_local_jsonl)
@@ -405,40 +463,34 @@ def main():
             if not prompt or not answer:
                 dropped_empty += 1
                 continue
-            prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
-            if prefix_txt in seen_local:
+            if prompt in seen_local:
                 continue
-            seen_local.add(prefix_txt)
-            p_ids = encode_fast(prefix_txt)
-            t_ids = encode_fast(target_txt)
-            if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
-                dropped_long_prompt += 1
+            seen_local.add(prompt)
+            grp = _encode_group(prompt, think, answer)
+            if grp is None:
                 continue
-            if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
-                dropped_long += 1
-                continue
-            local_unique.append((p_ids, t_ids, prefix_txt, target_txt))
-            local_unique_ratios.append(_thai_char_ratio(raw_think) if raw_think else -1.0)
+            local_unique.append(grp)
+            local_unique_ratios.append(_thai_char_ratio(think) if think else -1.0)
 
     if len(encoded) + len(local_unique) < 2:
         raise ValueError(f"Need at least 2 valid SFT samples, got {len(encoded) + len(local_unique)}")
 
-    # Split non-local and unique local sets BEFORE repeating local train rows to prevent train/val leakage.
+    # Split at the PROBLEM-GROUP level BEFORE flattening or repeating local train rows (zero leakage!).
     rng = random.Random(args.seed)
     rng.shuffle(encoded)
     if encoded:
         n_val = max(1, int(round(len(encoded) * args.val_ratio))) if len(encoded) >= 2 else 0
-        val_rows = encoded[:n_val]
-        train_rows = encoded[n_val:]
+        val_groups = encoded[:n_val]
+        train_groups = encoded[n_val:]
     else:
-        val_rows, train_rows = [], []
+        val_groups, train_groups = [], []
 
-    local_val: list[tuple[list[int], list[int], str, str]] = []
-    local_train: list[tuple[list[int], list[int], str, str]] = []
+    local_val_groups: list[list[tuple[list[int], list[int], str, str, str]]] = []
+    local_train_groups: list[list[tuple[list[int], list[int], str, str, str]]] = []
     if local_unique:
         order = list(range(len(local_unique)))
         rng.shuffle(order)
-        if len(local_unique) >= 2 and (not val_rows or args.val_ratio > 0.0):
+        if len(local_unique) >= 2 and (not val_groups or args.val_ratio > 0.0):
             n_lval = max(1, int(round(len(local_unique) * args.val_ratio)))
             if n_lval >= len(local_unique):
                 n_lval = len(local_unique) - 1
@@ -447,48 +499,55 @@ def main():
         lval_idx = set(order[:n_lval])
         rep = max(1, int(args.local_code_repeat))
         for i in order:
-            row = local_unique[i]
+            grp = local_unique[i]
             ratio_i = local_unique_ratios[i]
             if i in lval_idx:
-                local_val.append(row)
+                local_val_groups.append(grp)
                 if ratio_i >= 0.0:
                     thought_ratios.append(ratio_i)
             else:
                 for _ in range(rep):
-                    local_train.append(row)
+                    local_train_groups.append(grp)
                     if ratio_i >= 0.0:
                         thought_ratios.append(ratio_i)
-        local_code_count = len(local_train)
-        val_rows.extend(local_val)
-        train_rows.extend(local_train)
+        local_code_count = len(local_train_groups)
+        val_groups.extend(local_val_groups)
+        train_groups.extend(local_train_groups)
 
-    if not val_rows or not train_rows:
-        pool = train_rows + val_rows
-        val_rows = pool[:1]
-        train_rows = pool[1:]
+    if not val_groups or not train_groups:
+        pool = train_groups + val_groups
+        val_groups = pool[:1]
+        train_groups = pool[1:]
+    train_rows = [pair for grp in train_groups for pair in grp]
+    val_rows = [pair for grp in val_groups for pair in grp]
     rng.shuffle(train_rows)
     rng.shuffle(val_rows)
     all_rows = train_rows + val_rows
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(_pack_split([(p, t) for p, t, _, _ in train_rows], args.prefix_len, args.target_len, pad_id, eos_id), out_dir / "train_pairs.pt")
-    torch.save(_pack_split([(p, t) for p, t, _, _ in val_rows], args.prefix_len, args.target_len, pad_id, eos_id), out_dir / "val_pairs.pt")
+    torch.save(_pack_split([(p, t) for p, t, _, _, _ in train_rows], args.prefix_len, args.target_len, pad_id, eos_id), out_dir / "train_pairs.pt")
+    torch.save(_pack_split([(p, t) for p, t, _, _, _ in val_rows], args.prefix_len, args.target_len, pad_id, eos_id), out_dir / "val_pairs.pt")
 
     with (out_dir / "test_prompts.pickle").open("wb") as f:
-        pickle.dump([pt for _, _, pt, _ in val_rows], f)
+        pickle.dump([pt for _, _, pt, _, _ in val_rows], f)
     with (out_dir / "test_refs.pickle").open("wb") as f:
-        pickle.dump([tt for _, _, _, tt in val_rows], f)
+        pickle.dump([tt for _, _, _, tt, _ in val_rows], f)
 
     total_tgt_tokens = len(all_rows) * max(args.target_len, 1)
-    non_pad_tgt_tokens = sum(min(len(t) + 1, args.target_len) for _, t, _, _ in all_rows)
+    non_pad_tgt_tokens = sum(min(len(t) + 1, args.target_len) for _, t, _, _, _ in all_rows)
     tag_counts = {}
     for tag_name in ("<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>"):
         tid = tok.special_token_ids.get(tag_name)
         if tid is not None:
-            tag_counts[tag_name] = sum(t.count(tid) for _, t, _, _ in all_rows)
+            tag_counts[tag_name] = sum(t.count(tid) for _, t, _, _, _ in all_rows)
+    stage_counts = {}
+    for _, _, _, _, st in all_rows:
+        stage_counts[st] = stage_counts.get(st, 0) + 1
 
     sft_meta = {
+        "two_stage": bool(args.two_stage),
+        "stage_counts": stage_counts,
         "train_samples": len(train_rows),
         "val_samples": len(val_rows),
         "primary_samples": primary_count,
@@ -496,15 +555,15 @@ def main():
         "thai_code_samples": thai_code_count,
         "local_thai_code_samples": local_code_count,
         "local_thai_code_unique": len(local_unique),
-        "local_thai_code_val_samples": len(local_val),
+        "local_thai_code_val_samples": len(local_val_groups),
         "used_hf_fast_tokenizer": hf_tok is not None,
         "prefix_len": args.prefix_len,
         "target_len": args.target_len,
         "eos_token_id": eos_id,
         "pad_token_id": pad_id,
         "vocab_size": tok.vocab_size,
-        "avg_prompt_tokens": round(sum(len(p) for p, _, _, _ in all_rows) / len(all_rows), 2),
-        "avg_target_tokens": round(sum(len(t) for _, t, _, _ in all_rows) / len(all_rows), 2),
+        "avg_prompt_tokens": round(sum(len(p) for p, _, _, _, _ in all_rows) / len(all_rows), 2),
+        "avg_target_tokens": round(sum(len(t) for _, t, _, _, _ in all_rows) / len(all_rows), 2),
         "pad_token_ratio": round(1.0 - (non_pad_tgt_tokens / max(total_tgt_tokens, 1)), 4),
         "special_tag_counts": tag_counts,
         "avg_thai_thought_ratio": round(sum(thought_ratios) / len(thought_ratios), 4) if thought_ratios else None,
