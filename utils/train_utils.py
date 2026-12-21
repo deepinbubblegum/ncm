@@ -136,7 +136,7 @@ def resolve_special_token_ids(data_dir: Path | None, cfg=None):
     return int(eos_id), int(pad_id)
 
 
-def compute_token_unigram(data, vocab_size: int, max_tokens: int = 2_000_000):
+def compute_token_unigram(data, vocab_size: int, max_tokens: int = 2_000_000, ignore_ids: tuple[int, ...] = ()):
     """Estimate pre-tokenizer token unigram distribution for repetition penalty allowance."""
     n = min(len(data), int(max_tokens))
     if n <= 0:
@@ -147,6 +147,9 @@ def compute_token_unigram(data, vocab_size: int, max_tokens: int = 2_000_000):
         sample = np.asarray(data[:n], dtype=np.int64)
     sample = sample[(sample >= 0) & (sample < int(vocab_size))]
     counts = np.bincount(sample, minlength=int(vocab_size)).astype(np.float64)
+    for tid in ignore_ids:
+        if 0 <= int(tid) < int(vocab_size):
+            counts[int(tid)] = 0.0
     total = max(float(counts.sum()), 1.0)
     return torch.from_numpy((counts / total).astype(np.float32))
 

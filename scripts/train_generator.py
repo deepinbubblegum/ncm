@@ -276,8 +276,8 @@ def estimate_loss(model, val_data, cfg, device, *, data_mode="unconditional", eo
     return out
 
 
-def build_inference_stats(vqvae, data, data_mode, cfg, device):
-    """Compute level0_unigram and token_unigram to bundle inside generator.pt."""
+def build_inference_stats(vqvae, data, data_mode, cfg, device, pad_id: int = 1):
+    """Compute level0_unigram and pad-excluded token_unigram to bundle inside generator.pt."""
     inf = {}
     try:
         if data_mode == "conditional":
@@ -295,7 +295,7 @@ def build_inference_stats(vqvae, data, data_mode, cfg, device):
             inf["level0_unigram"] = (counts0 / counts0.sum().clamp_min(1.0)).float()
             flat = tgt.reshape(-1)
             vs_in = int(cfg.vqvae.in_vocab_size)
-            valid = flat[(flat >= 0) & (flat < vs_in)]
+            valid = flat[(flat >= 0) & (flat < vs_in) & (flat != int(pad_id))]
             ctok = torch.bincount(valid, minlength=vs_in).to(torch.float64)
             inf["token_unigram"] = (ctok / ctok.sum().clamp_min(1.0)).float()
         else:
@@ -307,7 +307,9 @@ def build_inference_stats(vqvae, data, data_mode, cfg, device):
                 device,
                 num_batches=min(64, max(8, int(cfg.train.eval_batches))),
             ).cpu()
-            inf["token_unigram"] = compute_token_unigram(data, int(cfg.vqvae.in_vocab_size)).cpu()
+            inf["token_unigram"] = compute_token_unigram(
+                data, int(cfg.vqvae.in_vocab_size), ignore_ids=(int(pad_id),)
+            ).cpu()
     except Exception as e:
         print(f"warning: could not compute inference unigram stats: {e}")
     return inf
@@ -538,7 +540,7 @@ def main():
             print(f"saved {ckpt_path} ({time.perf_counter()-t_save:.1f}s)")
 
     # Bundle inference stats (level0_unigram / token_unigram) into final checkpoint without redundant Drive writes.
-    inf_stats = build_inference_stats(vqvae, train_data, data_mode, cfg, device)
+    inf_stats = build_inference_stats(vqvae, train_data, data_mode, cfg, device, pad_id=pad_id)
     final_extra = {
         "config": OmegaConf.to_container(cfg, resolve=True),
         "history": history,

@@ -235,6 +235,10 @@ def main():
                     help="Optional Thai-prompted Python code HF dataset (e.g. wannaphong/verifiable-pythonic-function-calling-lite-thai)")
     ap.add_argument("--max-thai-code-samples", type=int, default=0,
                     help="Maximum samples to take from --hf-thai-code-dataset (default: 0 = skip unless > 0)")
+    ap.add_argument("--thai-code-local-jsonl", default=None,
+                    help="Optional local JSONL of Thai-prompted Python def+think examples (e.g. configs/data/thai_python_think_sft.jsonl)")
+    ap.add_argument("--local-code-repeat", type=int, default=1,
+                    help="Repeat factor for --thai-code-local-jsonl to balance against larger math datasets")
     ap.add_argument("--tokenizer-dir", required=True, help="Directory with bpe_vocab_*.pickle, bpe_merges_*.pickle, meta.json")
     ap.add_argument("--vocab-size", type=int, default=None)
     ap.add_argument("--out-dir", required=True)
@@ -301,6 +305,7 @@ def main():
     primary_count = 0
     code_count = 0
     thai_code_count = 0
+    local_code_count = 0
 
     for rec, check_thai in iter_records():
         prompt, think, answer = _extract_fields(rec)
@@ -366,6 +371,30 @@ def main():
         if thai_code_count >= args.max_thai_code_samples:
             break
 
+    if args.thai_code_local_jsonl:
+        local_path = Path(args.thai_code_local_jsonl)
+        local_rows = [json.loads(ln) for ln in local_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        rep = max(1, int(args.local_code_repeat))
+        for _ in range(rep):
+            for rec in local_rows:
+                prompt, think, answer = _extract_fields(rec)
+                if not prompt or not answer:
+                    dropped_empty += 1
+                    continue
+                prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
+                p_ids = encode_fast(prefix_txt)
+                t_ids = encode_fast(target_txt)
+                if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
+                    dropped_long_prompt += 1
+                    continue
+                if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
+                    dropped_long += 1
+                    continue
+                if raw_think:
+                    thought_ratios.append(_thai_char_ratio(raw_think))
+                encoded.append((p_ids, t_ids, prefix_txt, target_txt))
+                local_code_count += 1
+
     if len(encoded) < 2:
         raise ValueError(f"Need at least 2 valid SFT samples, got {len(encoded)}")
 
@@ -385,12 +414,21 @@ def main():
     with (out_dir / "test_refs.pickle").open("wb") as f:
         pickle.dump([tt for _, _, _, tt in val_rows], f)
 
+    total_tgt_tokens = len(encoded) * max(args.target_len, 1)
+    non_pad_tgt_tokens = sum(min(len(t) + 1, args.target_len) for _, t, _, _ in encoded)
+    tag_counts = {}
+    for tag_name in ("<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>"):
+        tid = tok.special_token_ids.get(tag_name)
+        if tid is not None:
+            tag_counts[tag_name] = sum(t.count(tid) for _, t, _, _ in encoded)
+
     sft_meta = {
         "train_samples": len(train_rows),
         "val_samples": len(val_rows),
         "primary_samples": primary_count,
         "code_samples": code_count,
         "thai_code_samples": thai_code_count,
+        "local_thai_code_samples": local_code_count,
         "used_hf_fast_tokenizer": hf_tok is not None,
         "prefix_len": args.prefix_len,
         "target_len": args.target_len,
@@ -399,6 +437,8 @@ def main():
         "vocab_size": tok.vocab_size,
         "avg_prompt_tokens": round(sum(len(p) for p, _, _, _ in encoded) / len(encoded), 2),
         "avg_target_tokens": round(sum(len(t) for _, t, _, _ in encoded) / len(encoded), 2),
+        "pad_token_ratio": round(1.0 - (non_pad_tgt_tokens / max(total_tgt_tokens, 1)), 4),
+        "special_tag_counts": tag_counts,
         "avg_thai_thought_ratio": round(sum(thought_ratios) / len(thought_ratios), 4) if thought_ratios else None,
         "dropped_empty": dropped_empty,
         "dropped_thai_ratio": dropped_thai_ratio,

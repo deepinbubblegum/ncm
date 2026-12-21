@@ -468,6 +468,28 @@ class TestThaiNCMTraining(unittest.TestCase):
         decoded = fake.decode(ids)
         self.assertEqual(decoded, "<|think|>สวัสดี<|/think|><|answer|>สวัสดี<|/answer|>")
 
+    def test_token_unigram_excludes_pad_and_polish_boosts_special_tags(self):
+        from utils.train_utils import compute_token_unigram
+        from scripts.polish_vqvae_sft import build_special_tag_weights
+        data = torch.tensor([1, 1, 1, 1, 2, 3, 4], dtype=torch.long)
+        u = compute_token_unigram(data, 10, ignore_ids=(1,))
+        self.assertEqual(u[1].item(), 0.0)
+        self.assertAlmostEqual(u.sum().item(), 1.0, places=5)
+        self.assertAlmostEqual(u[2].item(), 1.0 / 3.0, places=5)
+
+        special = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>", **THINK_SPECIAL_TOKENS}
+        vocab = {i: tok.encode("utf-8") for i, tok in enumerate(special.values())}
+        vocab[len(vocab)] = b"hello"
+        tok = BPETokenizer(vocab, [], special_tokens=special, pretokenize_pattern=THAI_CODE_PRETOKENIZE_PATTERN)
+        w, boosted = build_special_tag_weights(tok, len(vocab), 10.0, torch.device("cpu"))
+        self.assertEqual(w[tok.pad_token_id].item(), 1.0)
+        self.assertEqual(w[tok.special_token_ids["<|think|>"]].item(), 10.0)
+        self.assertEqual(w[tok.special_token_ids["<|/think|>"]].item(), 10.0)
+        self.assertEqual(w[tok.special_token_ids["<|answer|>"]].item(), 10.0)
+        self.assertEqual(w[tok.special_token_ids["<|/answer|>"]].item(), 10.0)
+        self.assertEqual(w[len(vocab) - 1].item(), 1.0)
+        self.assertGreaterEqual(len(boosted), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

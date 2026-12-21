@@ -99,12 +99,12 @@ tokenizer:
 generation:
   soft_decisions: true
   soft_temperature: 1.0
-  temperature: 0.8
+  temperature: 0.6
   top_k: 40
   top_p: 0.95
   cfg_scale: 0.0
-  frequency_penalty: 1.5
-  frequency_deficit: 1.0
-  adjacency_penalty: 5,4,0.5
-  frequency_allowance: generator.pt:inference.token_unigram
+  frequency_penalty: 0.0
+  frequency_deficit: 0.0
+  adjacency_penalty: null
+  frequency_allowance: null
   cut_at_eos: true
