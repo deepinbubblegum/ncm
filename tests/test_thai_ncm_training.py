@@ -378,6 +378,50 @@ class TestThaiNCMTraining(unittest.TestCase):
                         found.append(ast.literal_eval(kw.value))
         self.assertEqual(found, [False])
 
+    def test_partial_asserts_signature_reward_and_pass_at_k(self):
+        from scripts.eval_thai_code import evaluate_pass1, extract_expected_func_name, run_partial_asserts
+
+        tests = "assert add(2, 3) == 5\nassert add(0, 0) == 0\nassert add(-1, 1) == 0"
+        self.assertEqual(extract_expected_func_name(tests), "add")
+        p_cnt, t_cnt, _ = run_partial_asserts("def add(a, b):\n    return 5", tests)
+        self.assertEqual((p_cnt, t_cnt), (1, 3))
+        p_full, t_full, _ = run_partial_asserts("def add(a, b):\n    return a + b", tests)
+        self.assertEqual((p_full, t_full), (3, 3))
+        p_fb, t_fb, _ = run_partial_asserts("def add(a, b):\n    return a + b", "x = 2\nassert add(x, 3) == 5")
+        self.assertEqual((p_fb, t_fb), (1, 1))
+
+        # Reward ordering: full > partial > sig_only > wrong_name > syntax_error
+        r_full, inf_full = compute_verifiable_reward("```python\ndef add(a, b): return a + b\n```", tests)
+        r_part, inf_part = compute_verifiable_reward("```python\ndef add(a, b): return 5\n```", tests)
+        r_sig, inf_sig = compute_verifiable_reward("```python\ndef add(a, b): return 999\n```", tests)
+        r_wrong, _ = compute_verifiable_reward("```python\ndef foo(a, b): return 999\n```", tests)
+        r_syn, _ = compute_verifiable_reward("```python\ndef add(:\n```", tests)
+        self.assertGreater(r_full, r_part)
+        self.assertGreater(r_part, r_sig)
+        self.assertGreater(r_sig, r_wrong)
+        self.assertGreater(r_wrong, r_syn)
+        self.assertEqual((inf_full["asserts_passed"], inf_full["asserts_total"]), (3, 3))
+        self.assertEqual((inf_part["asserts_passed"], inf_part["asserts_total"]), (1, 3))
+        self.assertEqual(inf_sig["r_sig"], 0.3)
+
+        # Pass@k: first sample fails, second sample passes -> pass@1=0.0, pass@k=1.0
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            bench = d / "bench.jsonl"
+            samps = d / "samps.jsonl"
+            bench.write_text(json.dumps({"id": "p0", "reference": "def add(a, b): return a + b", "tests": tests}) + "\n", encoding="utf-8")
+            samps.write_text(
+                "\n".join([
+                    json.dumps({"id": "p0", "dataset_index": 0, "output": "```python\ndef add(a, b): return 0\n```"}),
+                    json.dumps({"id": "p0", "dataset_index": 0, "output": "```python\ndef add(a, b): return a + b\n```"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            res = evaluate_pass1(bench, samps)
+        self.assertEqual(res["pass_at_1"], 0.0)
+        self.assertEqual(res["pass_at_k"], 1.0)
+        self.assertEqual((res["k_min"], res["k_max"]), (2, 2))
+
     def test_build_code_syntax_weights(self):
         import pickle
         with tempfile.TemporaryDirectory() as td:

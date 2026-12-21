@@ -41,7 +41,8 @@ from scripts.eval_thai_code import (
     _extract_answer,
     _extract_python_candidates,
     _extract_thought,
-    _run_python_asserts,
+    extract_expected_func_name,
+    run_partial_asserts,
     thai_alpha_ratio,
 )
 from scripts.train_generator import build_per_level_content_weights, build_target_layout
@@ -64,7 +65,9 @@ from utils.train_utils import (
 
 
 def compute_verifiable_reward(text: str, tests: str, *, min_thai_ratio: float = 0.6, timeout_s: float = 2.0) -> tuple[float, dict]:
-    """Return (scalar_reward, breakdown) rewarding Thai <think> + valid & passing Python code."""
+    """Return (scalar_reward, breakdown) with dense partial credit for Thai <think>, syntax, signature, and unit tests."""
+    import ast
+
     has_think, thought = _extract_thought(text)
     r_tag = 0.2 if has_think else 0.0
     th_ratio = thai_alpha_ratio(thought) if has_think else 0.0
@@ -73,21 +76,36 @@ def compute_verifiable_reward(text: str, tests: str, *, min_thai_ratio: float = 
     answer = _extract_answer(text)
     cands = _extract_python_candidates(answer)
     code = cands[0] if cands else ""
+    expected_name = extract_expected_func_name(tests)
     r_syntax = 0.0
+    r_sig = 0.0
     r_pass = 0.0
+    p_cnt = 0
+    t_cnt = 0
     reason = "no_code"
     if code:
-        ok, reason = _run_python_asserts(code, tests, timeout_s=timeout_s)
-        if not reason.startswith("SyntaxError"):
+        try:
+            tree = ast.parse(code)
             r_syntax = 0.5
-        if ok:
-            r_pass = 2.0
-    total = r_tag + r_thai + r_syntax + r_pass
+            if expected_name and any(
+                isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == expected_name
+                for n in tree.body
+            ):
+                r_sig = 0.3
+            p_cnt, t_cnt, reason = run_partial_asserts(code, tests, timeout_s=timeout_s)
+            if t_cnt > 0:
+                r_pass = 2.0 * (p_cnt / t_cnt)
+        except SyntaxError as e:
+            reason = f"SyntaxError: {e.msg} (line {e.lineno})"
+    total = r_tag + r_thai + r_syntax + r_sig + r_pass
     return float(total), {
         "has_think": has_think,
         "thai_ratio": round(th_ratio, 3),
         "r_syntax": r_syntax,
-        "r_pass": r_pass,
+        "r_sig": r_sig,
+        "r_pass": round(r_pass, 4),
+        "asserts_passed": p_cnt,
+        "asserts_total": t_cnt,
         "reason": reason,
     }
 
@@ -225,7 +243,7 @@ def _grpo_step(
         text = tokenizer.decode(row, skip_special_tokens=False)
         r, info = compute_verifiable_reward(text, tests, timeout_s=timeout_s)
         rewards_list.append(r)
-        if info["r_pass"] > 0:
+        if info["asserts_total"] > 0 and info["asserts_passed"] == info["asserts_total"]:
             passed_cnt += 1
 
     rewards = torch.tensor(rewards_list, dtype=torch.float32, device=device)

@@ -363,15 +363,90 @@ def _run_python_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[
             pass
 
 
+_ASSERT_FUNC_RE = re.compile(r"^\s*assert\s+(?:not\s+)?([A-Za-z_]\w*)\s*\(", re.MULTILINE)
+
+
+def extract_expected_func_name(tests: str) -> str | None:
+    """Best-effort extraction of the target function name tested by `assert func(...)`."""
+    if not tests:
+        return None
+    for m in _ASSERT_FUNC_RE.finditer(tests):
+        name = m.group(1)
+        if name not in ("isinstance", "len", "abs", "round", "all", "any", "sum", "sorted", "list", "dict", "set", "tuple", "str", "int", "float", "bool"):
+            return name
+    return None
+
+
+def run_partial_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[int, int, str]:
+    """Run unit tests in ONE isolated subprocess and return `(passed, total, reason)`.
+
+    When all non-empty non-comment lines in `tests` are standalone `assert ...` lines,
+    each assert is evaluated independently so GRPO gets dense partial credit.
+    """
+    lines = [ln.strip() for ln in (tests or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not lines:
+        return 0, 0, "no_tests"
+    if not all(ln.startswith("assert ") for ln in lines):
+        ok, reason = _run_python_asserts(code, tests, timeout_s=timeout_s)
+        return (1, 1, "ok") if ok else (0, 1, reason)
+    try:
+        ast.parse(code)
+    except SyntaxError as e:
+        return 0, len(lines), f"SyntaxError: {e.msg} (line {e.lineno})"
+
+    harness = (
+        f"{code}\n\n"
+        f"_ncm_tests = {lines!r}\n"
+        "_ncm_ok = 0\n"
+        "_ncm_err = ''\n"
+        "for _t in _ncm_tests:\n"
+        "    try:\n"
+        "        exec(_t, globals())\n"
+        "        _ncm_ok += 1\n"
+        "    except Exception as _e:\n"
+        "        if not _ncm_err:\n"
+        "            _ncm_err = f'{type(_e).__name__}: {_e}'[:120]\n"
+        "print(f'__NCM_PASS__={_ncm_ok}/{len(_ncm_tests)}|{_ncm_err}')\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+        tf.write(harness)
+        tmp_path = tf.name
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", tmp_path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        for out_ln in reversed((proc.stdout or "").splitlines()):
+            if out_ln.startswith("__NCM_PASS__="):
+                payload = out_ln[len("__NCM_PASS__="):]
+                counts, _, err = payload.partition("|")
+                p_s, _, t_s = counts.partition("/")
+                p_i, t_i = int(p_s), int(t_s)
+                return p_i, t_i, ("ok" if p_i == t_i else (err or "AssertionError"))
+        err_lines = [ln for ln in (proc.stderr or "").splitlines() if ln.strip()]
+        return 0, len(lines), (err_lines[-1][:140] if err_lines else f"exit={proc.returncode}")
+    except subprocess.TimeoutExpired:
+        return 0, len(lines), f"timeout>{timeout_s}s"
+    finally:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def evaluate_pass1(benchmark_jsonl: Path, samples_jsonl: Path | None = None, *, use_reference: bool = False, timeout_s: float = 2.0):
-    """Evaluate Thai-prompted Python Pass@1 unit tests on samples.jsonl (or reference solutions)."""
+    """Evaluate Thai-prompted Python Pass@1 (and Pass@k when multiple samples per problem exist)."""
     problems = [
         json.loads(line)
         for line in benchmark_jsonl.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    by_id: dict[str, str] = {}
-    by_idx: dict[int, str] = {}
+    by_id: dict[str, list[str]] = {}
+    by_idx: dict[int, list[str]] = {}
     if not use_reference:
         if samples_jsonl is None:
             raise ValueError("Provide samples_jsonl or set use_reference=True")
@@ -380,41 +455,66 @@ def evaluate_pass1(benchmark_jsonl: Path, samples_jsonl: Path | None = None, *, 
             if not line:
                 continue
             obj = json.loads(line)
+            out_s = str(obj.get("output", ""))
             if "id" in obj:
-                by_id[str(obj["id"])] = str(obj.get("output", ""))
+                by_id.setdefault(str(obj["id"]), []).append(out_s)
             idx = int(obj.get("dataset_index", i))
-            by_idx[idx] = str(obj.get("output", ""))
+            by_idx.setdefault(idx, []).append(out_s)
 
     passed = 0
+    passed_any = 0
     syntax_ok = 0
+    syntax_ok_any = 0
     missing = 0
+    sample_counts = []
     failures = []
     for i, prob in enumerate(problems):
         pid = str(prob.get("id", f"prob_{i}"))
         if use_reference:
-            code = str(prob.get("reference", ""))
+            raw_list = [str(prob.get("reference", ""))]
         else:
-            raw_out = by_id.get(pid, by_idx.get(i))
-            if raw_out is None:
+            raw_list = by_id.get(pid) or by_idx.get(i) or []
+            if not raw_list:
                 missing += 1
                 failures.append({"id": pid, "reason": "missing_sample"})
                 continue
-            answer = _extract_answer(raw_out)
-            cands = _extract_python_candidates(answer)
-            code = cands[0] if cands else answer
-        try:
-            ast.parse(code)
-            syntax_ok += 1
-        except SyntaxError:
-            pass
-        ok, reason = _run_python_asserts(code, str(prob.get("tests", "")), timeout_s=timeout_s)
-        if ok:
-            passed += 1
-        else:
-            failures.append({"id": pid, "reason": reason})
+        sample_counts.append(len(raw_list))
+        prob_pass_any = False
+        prob_syn_any = False
+        first_reason = "ok"
+        for k_idx, raw_out in enumerate(raw_list):
+            if use_reference:
+                code = raw_out
+            else:
+                answer = _extract_answer(raw_out)
+                cands = _extract_python_candidates(answer)
+                code = cands[0] if cands else answer
+            syn_ok = False
+            try:
+                ast.parse(code)
+                syn_ok = True
+            except SyntaxError:
+                pass
+            ok, reason = _run_python_asserts(code, str(prob.get("tests", "")), timeout_s=timeout_s)
+            if k_idx == 0:
+                first_reason = reason
+                if syn_ok:
+                    syntax_ok += 1
+                if ok:
+                    passed += 1
+            if syn_ok:
+                prob_syn_any = True
+            if ok:
+                prob_pass_any = True
+        if prob_syn_any:
+            syntax_ok_any += 1
+        if prob_pass_any:
+            passed_any += 1
+        if first_reason != "ok":
+            failures.append({"id": pid, "reason": first_reason})
 
     total = len(problems)
-    return {
+    res = {
         "benchmark_file": str(benchmark_jsonl),
         "mode": "reference" if use_reference else "samples",
         "total": total,
@@ -422,6 +522,79 @@ def evaluate_pass1(benchmark_jsonl: Path, samples_jsonl: Path | None = None, *, 
         "syntax_ok": syntax_ok,
         "passed": passed,
         "pass_at_1": round(passed / max(total, 1), 4),
+        "failures": failures[:10],
+    }
+    if sample_counts and max(sample_counts) > 1:
+        res["k_min"] = min(sample_counts)
+        res["k_max"] = max(sample_counts)
+        res["avg_samples_per_problem"] = round(sum(sample_counts) / len(sample_counts), 2)
+        res["syntax_ok_any"] = syntax_ok_any
+        res["passed_any"] = passed_any
+        res["pass_at_k"] = round(passed_any / max(total, 1), 4)
+    return res
+
+
+def evaluate_tokenizer_recon_pass1(
+    cfg_path: str,
+    ckpt_path: str,
+    data_dir: Path | None,
+    benchmark_jsonl: Path,
+    device,
+    *,
+    timeout_s: float = 2.0,
+) -> dict:
+    """Measure VQ-VAE upper-bound pass@1 by reconstructing ground-truth benchmark references."""
+    root = Path(__file__).resolve().parents[1]
+    cfg = load_yaml(cfg_path)
+    model_cfg = cfg.model if "vector_quantizer_config" in cfg.model else cfg.tokenizer.vqvae
+    model = VQVAE(**OmegaConf.to_container(model_cfg, resolve=True)).to(device).eval()
+    load_checkpoint(resolve_path(root, ckpt_path), model=model, map_location=device, strict=True)
+
+    resolved_data = data_dir or resolve_path(root, cfg.data.dir)
+    ctx_len = int(model_cfg.context_length)
+    vocab_size = int(model_cfg.in_vocab_size)
+    tok = _load_bpe_from_dir(resolved_data, vocab_size)
+    st = tok.special_tokens
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else 1
+    eos_id = tok.eos_token_id if tok.eos_token_id is not None else 0
+    ans_s = st.get("answer_start", "<|answer|>")
+    ans_e = st.get("answer_end", "<|/answer|>")
+
+    probs = [json.loads(ln) for ln in benchmark_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    syntax_ok = 0
+    passed = 0
+    failures = []
+    with torch.no_grad():
+        for prob in probs:
+            ref_txt = f"{ans_s}\n```python\n{prob['reference']}\n```\n{ans_e}"
+            ids = tok.encode(ref_txt)[:ctx_len]
+            padded = ids + [pad_id] * max(0, ctx_len - len(ids))
+            x = torch.tensor([padded], dtype=torch.long, device=device)
+            logits = model.reconstruct(x)
+            rec_ids = logits[0].argmax(dim=-1).tolist()
+            if eos_id in rec_ids:
+                rec_ids = rec_ids[: rec_ids.index(eos_id)]
+            rec_txt = tok.decode(rec_ids, skip_special_tokens=False)
+            cands = _extract_python_candidates(_extract_answer(rec_txt))
+            code = cands[0] if cands else _extract_answer(rec_txt)
+            try:
+                ast.parse(code)
+                syntax_ok += 1
+            except SyntaxError:
+                pass
+            ok, reason = _run_python_asserts(code, str(prob.get("tests", "")), timeout_s=timeout_s)
+            if ok:
+                passed += 1
+            else:
+                failures.append({"id": prob.get("id"), "reason": reason})
+    total = len(probs)
+    return {
+        "benchmark_file": str(benchmark_jsonl),
+        "checkpoint": str(resolve_path(root, ckpt_path)),
+        "total": total,
+        "syntax_ok": syntax_ok,
+        "passed": passed,
+        "recon_pass_at_1": round(passed / max(total, 1), 4),
         "failures": failures[:10],
     }
 
@@ -435,29 +608,43 @@ def main():
     ap.add_argument("--val-batches", type=int, default=20)
     ap.add_argument("--samples-jsonl", default=None, help="JSONL generated by generate.py --out ...")
     ap.add_argument("--min-thai-thought-ratio", type=float, default=0.6)
-    ap.add_argument("--benchmark-jsonl", default=None, help="Optional Thai-prompted Pass@1 benchmark JSONL (e.g. eval_data/thai_code_pass1.jsonl)")
+    ap.add_argument("--benchmark-jsonl", default=None, help="Optional Thai-prompted Pass@1/Pass@k benchmark JSONL (e.g. eval_data/thai_code_pass1.jsonl)")
+    ap.add_argument("--recon-benchmark-jsonl", default=None, help="Optional benchmark JSONL to measure VQ-VAE reference reconstruction pass@1 ceiling")
     ap.add_argument("--verify-benchmark-refs", action="store_true", help="Run reference solutions in --benchmark-jsonl to verify unit tests")
     ap.add_argument("--pass1-timeout", type=float, default=2.0)
     ap.add_argument("--device", default=None)
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
 
-    if not args.tokenizer_ckpt and not args.samples_jsonl and not args.benchmark_jsonl:
-        raise ValueError("Provide --tokenizer-ckpt (with --tokenizer-config), --samples-jsonl, and/or --benchmark-jsonl")
+    if not args.tokenizer_ckpt and not args.samples_jsonl and not args.benchmark_jsonl and not args.recon_benchmark_jsonl:
+        raise ValueError("Provide --tokenizer-ckpt (with --tokenizer-config), --samples-jsonl, --benchmark-jsonl, and/or --recon-benchmark-jsonl")
 
     device = get_device(args.device)
     report: dict = {"device": str(device)}
 
-    if args.tokenizer_ckpt:
+    if args.tokenizer_ckpt and not (args.recon_benchmark_jsonl and not args.val_batches):
         if not args.tokenizer_config:
             raise ValueError("--tokenizer-config is required when using --tokenizer-ckpt")
-        report["tokenizer_eval"] = evaluate_tokenizer(
+        if args.val_batches > 0:
+            report["tokenizer_eval"] = evaluate_tokenizer(
+                args.tokenizer_config,
+                args.tokenizer_ckpt,
+                Path(args.data_dir) if args.data_dir else None,
+                Path(args.probe_jsonl) if args.probe_jsonl else None,
+                device,
+                val_batches=args.val_batches,
+            )
+
+    if args.recon_benchmark_jsonl:
+        if not args.tokenizer_ckpt or not args.tokenizer_config:
+            raise ValueError("--tokenizer-ckpt and --tokenizer-config are required for --recon-benchmark-jsonl")
+        report["recon_pass1_eval"] = evaluate_tokenizer_recon_pass1(
             args.tokenizer_config,
             args.tokenizer_ckpt,
             Path(args.data_dir) if args.data_dir else None,
-            Path(args.probe_jsonl) if args.probe_jsonl else None,
+            Path(args.recon_benchmark_jsonl),
             device,
-            val_batches=args.val_batches,
+            timeout_s=float(args.pass1_timeout),
         )
 
     if args.samples_jsonl:
