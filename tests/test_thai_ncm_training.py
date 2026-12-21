@@ -428,6 +428,29 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertEqual(res["pass_at_k"], 1.0)
         self.assertEqual((res["k_min"], res["k_max"]), (2, 2))
 
+    def test_validate_dataset_pack_leakage_nfc_and_code_verify(self):
+        from scripts.validate_dataset_pack import validate_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            sft = d / "sft.jsonl"
+            rl = d / "rl.jsonl"
+            ev = d / "eval.jsonl"
+            sft.write_text("\n".join([
+                json.dumps({"id": "s0", "prompt": "เขียนฟังก์ชัน add_two", "think": "รับสองเลขแล้วบวกกัน", "answer": "```python\ndef add_two(a, b): return a + b\n```", "tests": "assert add_two(1, 2) == 3", "domain": "python_code"}, ensure_ascii=False),
+                json.dumps({"id": "s1", "prompt": "สระอ\u0e4d\u0e32แตก", "think": "คิดภาษาไทย", "answer": "```python\ndef bad_fn(x): return x + 1\n```", "tests": "assert bad_fn(1) == 99", "domain": "python_code"}, ensure_ascii=False),
+            ]), encoding="utf-8")
+            rl.write_text(json.dumps({"id": "r0", "prompt": "เขียนฟังก์ชัน mul_two", "reference": "def mul_two(a, b): return a * b", "tests": "assert mul_two(2, 3) == 6"}, ensure_ascii=False) + "\n", encoding="utf-8")
+            ev.write_text(json.dumps({"id": "e0", "prompt": "other prompt", "reference": "def add_two(a, b): return a + b", "tests": "assert add_two(2, 2) == 4"}, ensure_ascii=False) + "\n", encoding="utf-8")
+            rep = validate_pack(sft_path=sft, rl_path=rl, exclude_paths=[ev], verify_code=True)
+        self.assertEqual(rep["splits"]["sft"]["decomposed_sara_am_rows"], 1)
+        self.assertEqual(rep["splits"]["sft"]["code_verified"], 2)
+        self.assertEqual(rep["splits"]["sft"]["code_verify_passed"], 1)
+        self.assertEqual(rep["splits"]["rl"]["code_verify_passed"], 1)
+        self.assertEqual(rep["leakage"]["sft_x_rl_funcs_count"], 0)
+        self.assertEqual(rep["leakage"]["sft_x_eval_funcs"], ["add_two"])
+        self.assertEqual(rep["leakage"]["rl_x_eval_funcs_count"], 0)
+
     def test_build_code_syntax_weights(self):
         import pickle
         with tempfile.TemporaryDirectory() as td:
