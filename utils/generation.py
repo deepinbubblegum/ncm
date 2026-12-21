@@ -119,6 +119,11 @@ class Generator:
             enable_resize_matmuls(codec.vq)
         compiled = False
         if options.compile and is_cuda:
+            import importlib.util
+            if importlib.util.find_spec("triton") is None:
+                print("warning: torch.compile disabled because Triton is not installed")
+                options.compile = False
+        if options.compile and is_cuda:
             try:
                 torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 128)
                 torch._dynamo.config.accumulated_cache_size_limit = max(
