@@ -55,7 +55,7 @@ def _extract_names(rec: dict) -> set[str]:
     names: set[str] = set()
     if rec.get("entry_point"):
         names.add(str(rec["entry_point"]).strip())
-    for k in ("prompt", "answer", "reference", "canonical_solution"):
+    for k in ("prompt", "answer", "reference", "canonical_solution", "output", "response", "solution"):
         for m in _DEF_RE.finditer(str(rec.get(k) or "")):
             names.add(m.group(1))
     fn = extract_expected_func_name(str(rec.get("tests") or ""))
