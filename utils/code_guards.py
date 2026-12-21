@@ -44,31 +44,71 @@ def mask_forbidden_code_tags(
     return out
 
 
+def _strip_code_fence(text: str) -> str:
+    """Extract inner code block if wrapped in markdown fences; otherwise return text as-is."""
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    return m.group(1) if m else text
+
+
+def select_valid_eos_prefix(
+    tokens: torch.Tensor,
+    eos_id: int,
+    decode_fn,
+) -> list[str]:
+    """For parallel-decoded NCM outputs, try successive EOS cut points and pick the first valid Python AST."""
+    results: list[str] = []
+    B = tokens.size(0)
+    for b in range(B):
+        row = tokens[b].tolist()
+        eos_positions = [i for i, t in enumerate(row) if t == int(eos_id)]
+        if not eos_positions:
+            results.append(decode_fn(row))
+            continue
+        chosen = None
+        for pos in eos_positions:
+            text = decode_fn(row[:pos])
+            code = _strip_code_fence(text)
+            if not code.strip():
+                continue
+            try:
+                ast.parse(code)
+                chosen = text
+                break
+            except SyntaxError:
+                continue
+        results.append(chosen if chosen is not None else decode_fn(row[:eos_positions[0]]))
+    return results
+
+
 def guard_eos_with_ast(
     base_logits: torch.Tensor,
     tokens: torch.Tensor,
     eos_id: int,
     decode_fn,
 ) -> torch.Tensor:
-    """Accept EOS at position t only if the decoded code prefix parses cleanly; else pick 2nd-best token."""
+    """Keep the earliest EOS cut point whose decoded prefix parses cleanly (fallback: first EOS)."""
     out = tokens.clone()
     B, T = out.shape
     for b in range(B):
         eos_positions = (out[b] == int(eos_id)).nonzero(as_tuple=False).flatten().tolist()
-        if not eos_positions:
+        if len(eos_positions) <= 1:
             continue
-        pos = eos_positions[0]
-        prefix_ids = out[b, :pos].tolist()
-        try:
-            text = decode_fn(prefix_ids)
-            if text.strip():
-                ast.parse(text)
-            continue
-        except SyntaxError:
-            pass
-        row_logits = base_logits[b, pos].clone()
-        row_logits[int(eos_id)] = float("-inf")
-        out[b, pos] = int(row_logits.argmax().item())
+        for pos in eos_positions:
+            code = _strip_code_fence(decode_fn(out[b, :pos].tolist()))
+            if not code.strip():
+                continue
+            try:
+                ast.parse(code)
+                # Keep this valid EOS cut point and clear earlier spurious EOS tokens only if needed.
+                if pos > eos_positions[0]:
+                    row_logits = base_logits[b, :pos].clone()
+                    row_logits[:, int(eos_id)] = float("-inf")
+                    for ep in eos_positions:
+                        if ep < pos:
+                            out[b, ep] = int(row_logits[ep].argmax().item())
+                break
+            except SyntaxError:
+                continue
     return out
 
 
@@ -156,6 +196,10 @@ def _analyze_function_scope(fn: ast.FunctionDef | ast.AsyncFunctionDef, module_d
         if isinstance(node, ast.ExceptHandler) and node.name:
             defined.add(node.name)
             local_defined[node.name] += 1
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            for nm in node.names:
+                defined.add(nm)
+            return
         if isinstance(node, ast.AugAssign):
             if isinstance(node.target, ast.Name):
                 load_counts[node.target.id] += 1

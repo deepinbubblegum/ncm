@@ -949,11 +949,20 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertTrue(torch.isfinite(masked[..., 0]).all())
         self.assertTrue(torch.isfinite(masked[..., 4]).all())
 
-        # AST-guarded EOS rejects EOS on incomplete Python syntax and picks 2nd-best token.
-        lg_eos = torch.tensor([[[0.0, 0.0, 0.0, 0.0, 5.0], [10.0, 0.0, 0.0, 0.0, 8.0]]])
-        toks_eos = torch.tensor([[4, 0]])
-        guarded = guard_eos_with_ast(lg_eos, toks_eos, eos_id=0, decode_fn=lambda ids: "def f(")
+        # Multi-EOS selector picks the earliest EOS cut point whose Python AST parses (skipping spurious early EOS).
+        from utils.code_guards import select_valid_eos_prefix
+        toks_multi = torch.tensor([[4, 0, 4, 4, 0]])
+        dec_map = {
+            (4,): "def f(",
+            (4, 0, 4, 4): "def f():\n    return 1\n",
+        }
+        picked = select_valid_eos_prefix(toks_multi, eos_id=0, decode_fn=lambda ids: dec_map.get(tuple(ids), ""))
+        self.assertEqual(picked[0], "def f():\n    return 1\n")
+        lg_multi = torch.zeros(1, 5, 5)
+        lg_multi[0, 1, 4] = 8.0
+        guarded = guard_eos_with_ast(lg_multi, toks_multi, eos_id=0, decode_fn=lambda ids: dec_map.get(tuple(ids), ""))
         self.assertEqual(int(guarded[0, 1].item()), 4)
+        self.assertEqual(int(guarded[0, 4].item()), 0)
 
         # 3. Guard B: AST repair safety on ALL 164 HumanEval-TH reference solutions (0 modified!).
         with open("eval_data/humaneval_th/humaneval_th.jsonl", encoding="utf-8") as fh:
