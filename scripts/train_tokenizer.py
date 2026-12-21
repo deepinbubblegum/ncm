@@ -108,6 +108,8 @@ def main():
     set_seed(seed)
     device = get_device(args.device)
     if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
     print(f"device={device}")
 
@@ -120,8 +122,11 @@ def main():
     model = VQVAE(**OmegaConf.to_container(cfg.model, resolve=True)).to(device)
     syntax_w = float(cfg.train.get("code_syntax_loss_weight", 1.0) or 1.0)
     ce_weight = build_code_syntax_weights(data_dir, int(cfg.model.in_vocab_size), syntax_w, device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.train.lr), betas=(0.9, 0.95), weight_decay=float(cfg.train.weight_decay))
     use_scaler = device.type == "cuda" and bool(cfg.train.amp) and str(cfg.train.amp_dtype) == "fp16"
+    adamw_kwargs = dict(lr=float(cfg.train.lr), betas=(0.9, 0.95), weight_decay=float(cfg.train.weight_decay))
+    if device.type == "cuda" and not use_scaler:
+        adamw_kwargs["fused"] = True
+    optimizer = torch.optim.AdamW(model.parameters(), **adamw_kwargs)
     scaler = torch.amp.GradScaler('cuda', enabled=use_scaler)
 
     start_step = 0
