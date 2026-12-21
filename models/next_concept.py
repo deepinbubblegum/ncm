@@ -28,10 +28,12 @@ class _TiedCodebookHead(nn.Module):
 
     def forward(self, x):
         z = self.proj(x)
-        E_sq = (self.E ** 2).sum(-1) if self.trainable else self.E_sq
-        neg_d2 = (2.0 * (z @ self.E.t()) - E_sq) / self.d_scale
-        out = neg_d2 * torch.exp(self.log_inv_T)
-        return out if self.bias is None else out + self.bias
+        E = self.E.to(z.dtype) if self.E.dtype != z.dtype else self.E
+        E_sq = ((self.E ** 2).sum(-1) if self.trainable else self.E_sq).to(z.dtype)
+        d_scale = self.d_scale.to(z.dtype)
+        neg_d2 = (2.0 * (z @ E.t()) - E_sq) / d_scale
+        out = neg_d2 * torch.exp(self.log_inv_T.to(z.dtype))
+        return out if self.bias is None else out + self.bias.to(z.dtype)
 
 
 class _SharedHeadView(nn.Module):
@@ -75,6 +77,7 @@ class NextConceptTransformer(Transformer):
         bias = config.bias
         vocab_size = config.vocab_size
         attn_pattern = config.attn_pattern if hasattr(config, 'attn_pattern') else 'block_diagonal'
+        self.attn_pattern = attn_pattern
         self.config = config
 
         # A tuple keeps the frozen VQ-VAE out of the module tree and the state dict.
@@ -346,10 +349,14 @@ class NextConceptTransformer(Transformer):
         offset = 0
         for i, level in enumerate(self.levels[self._lvl_first:]):
             chunk = x_target[:, offset:offset + level, :]
-            delta = self.post_upsample_convs[i](
-                chunk.transpose(-1, -2)
-            ).transpose(-1, -2)
-            refined_chunks.append(chunk + delta)
+            if i == 0 and self.l0_ar:
+                # Never apply bidirectional conv across AR level-0 inputs (would leak future targets).
+                refined_chunks.append(chunk)
+            else:
+                delta = self.post_upsample_convs[i](
+                    chunk.transpose(-1, -2)
+                ).transpose(-1, -2)
+                refined_chunks.append(chunk + delta)
             offset += level
         return torch.cat(refined_chunks, dim=1)
 
@@ -441,18 +448,41 @@ class NextConceptTransformer(Transformer):
 
     def _run_stack(self, prefix_emb, x, prefix_pad_mask=None):
         x = torch.cat([prefix_emb, x], dim=1)
-
-        attn_mask = self.attn_mask_for_masking
-        if prefix_pad_mask is not None:
-            attn_mask = attn_mask + self._prefix_pad_bias(
-                prefix_pad_mask, x.shape[1], attn_mask.dtype, x.device)
-
         rope = (self.rope_cos, self.rope_sin) if self.use_rope else None
         if self.use_flex_attention:
             block_mask = self._get_flex_block_mask(x.device)
             for block in self.transformer.blocks:
                 x = block(x, rope_cos_sin=rope, block_mask=block_mask)
+        elif self.attn_pattern == 'block_diagonal':
+            P = self.prefix_len
+            levels_target = tuple(self.levels[self._lvl_first:])
+            level_pad_biases = None
+            if prefix_pad_mask is not None:
+                p_bias = torch.where(
+                    prefix_pad_mask[:, None, None, :],
+                    torch.tensor(float('-inf'), dtype=x.dtype, device=x.device),
+                    torch.tensor(0.0, dtype=x.dtype, device=x.device),
+                )
+                level_pad_biases = [p_bias] + [
+                    F.pad(p_bias, (0, lk), value=0.0) for lk in levels_target
+                ]
+            l0_ar_mask = None
+            if self.l0_ar:
+                l0 = levels_target[0]
+                tail_ar = torch.triu(torch.full((1, 1, l0, l0), float('-inf'), dtype=x.dtype, device=x.device), diagonal=1)
+                if level_pad_biases is not None:
+                    l0_ar_mask = level_pad_biases[1].expand(-1, -1, l0, -1).clone()
+                    l0_ar_mask[:, :, :, P:P + l0] = l0_ar_mask[:, :, :, P:P + l0] + tail_ar
+                else:
+                    l0_ar_mask = F.pad(tail_ar, (P, 0), value=0.0)
+            bd_spec = (P, levels_target, level_pad_biases, l0_ar_mask)
+            for block in self.transformer.blocks:
+                x = block(x, rope_cos_sin=rope, block_diag_spec=bd_spec)
         else:
+            attn_mask = self.attn_mask_for_masking
+            if prefix_pad_mask is not None:
+                attn_mask = attn_mask + self._prefix_pad_bias(
+                    prefix_pad_mask, x.shape[1], attn_mask.dtype, x.device)
             for block in self.transformer.blocks:
                 x = block(x, attn_mask=attn_mask, rope_cos_sin=rope)
         x = self.transformer.ln_f(x)
@@ -644,7 +674,7 @@ class NextConceptTransformer(Transformer):
         if idx is None and self.query_level0:
             l0 = self.levels[0]
             _q0 = self.build_l0_query_input(B, prefix_emb.dtype)
-            if self.use_post_upsample_conv:
+            if self.use_post_upsample_conv and not self.l0_ar:
                 _q0 = self._apply_post_upsample_conv_single(_q0, 0)
             q = self.transformer.wte(_q0)
             if not self.use_rope:

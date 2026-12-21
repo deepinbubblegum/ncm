@@ -44,6 +44,7 @@ from tokenization.bpe_tokenizer import (
     BPETokenizer,
     LEGACY_GPT2_PRETOKENIZE_PATTERN,
     THAI_CODE_PRETOKENIZE_PATTERN,
+    THAI_CODE_V2_PRETOKENIZE_PATTERN,
 )
 from utils.train_utils import get_device, load_bin, load_checkpoint, load_yaml, resolve_path
 
@@ -73,6 +74,8 @@ _THINK_PATTERNS = (
 )
 _ANSWER_PATTERNS = (
     re.compile(r"<\|answer\|>(.*?)<\|/answer\|>", re.DOTALL),
+    re.compile(r"<\|answer\|>(.*)$", re.DOTALL),
+    re.compile(r"<\|/think\|>\s*(.*)$", re.DOTALL),
     re.compile(r"</think>\s*(.*)$", re.DOTALL),
 )
 _FENCED_PY_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -92,9 +95,10 @@ def _load_bpe_from_dir(data_dir: Path, vocab_size: int):
     vocab = pickle.loads((data_dir / f"bpe_vocab_{vocab_size}.pickle").read_bytes())
     merges = pickle.loads((data_dir / f"bpe_merges_{vocab_size}.pickle").read_bytes())
     special_tokens = meta.get("special_tokens") or {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>"}
-    pattern = meta.get("pretokenize_pattern") or (
-        THAI_CODE_PRETOKENIZE_PATTERN if meta.get("pretokenizer", "thai_code") == "thai_code" else LEGACY_GPT2_PRETOKENIZE_PATTERN
-    )
+    pattern = meta.get("pretokenize_pattern") or {
+        "thai_code_v2": THAI_CODE_V2_PRETOKENIZE_PATTERN,
+        "thai_code": THAI_CODE_PRETOKENIZE_PATTERN,
+    }.get(meta.get("pretokenizer", "thai_code_v2"), LEGACY_GPT2_PRETOKENIZE_PATTERN)
     return BPETokenizer(vocab, merges, special_tokens=special_tokens, pretokenize_pattern=pattern)
 
 

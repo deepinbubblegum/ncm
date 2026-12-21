@@ -25,7 +25,15 @@ from scripts.train_grpo_ncm import (
 )
 from scripts.train_tokenizer import build_code_syntax_weights
 from tokenization.bpe_tokenizer import BPETokenizer, THAI_CODE_PRETOKENIZE_PATTERN
-from utils.train_utils import init_generator_from_checkpoint, prune_step_checkpoints, save_checkpoint, validate_generator_config
+from utils.train_utils import (
+    EMA,
+    init_generator_from_checkpoint,
+    load_checkpoint,
+    prune_step_checkpoints,
+    save_checkpoint,
+    strip_orig_mod_prefix,
+    validate_generator_config,
+)
 
 
 def _make_tiny_vqvae_and_gen(query_level0=False, predict_level0=False, l0_ar=False, prefix_len=1):
@@ -310,6 +318,129 @@ class TestThaiNCMTraining(unittest.TestCase):
             (d / "bpe_vocab_6.pickle").write_bytes(pickle.dumps(vocab))
             w = build_code_syntax_weights(d, 6, 2.0, torch.device("cpu"))
             self.assertEqual(w.tolist(), [1.0, 1.0, 2.0, 2.0, 2.0, 1.0])
+
+    def test_ema_warmup_and_legacy_load(self):
+        lin = torch.nn.Linear(4, 2)
+        with torch.no_grad():
+            lin.weight.zero_()
+        ema = EMA(lin, decay=0.999, warmup=True)
+        with torch.no_grad():
+            lin.weight.fill_(10.0)
+        ema.update(lin)
+        # First update uses d = 2/11 (~0.1818), not 0.999!
+        self.assertLess(ema.current_decay(), 0.2)
+        self.assertGreater(ema.shadow["weight"].mean().item(), 8.0)
+
+        # Legacy state dict without num_updates resumes at full decay.
+        ema2 = EMA(lin, decay=0.999, warmup=True)
+        ema2.load_state_dict({"decay": 0.999, "shadow": ema.shadow})
+        self.assertEqual(ema2.current_decay(), 0.999)
+
+    def test_strip_orig_mod_prefix_roundtrip(self):
+        _, gen, _ = _make_tiny_vqvae_and_gen(query_level0=True, predict_level0=False, prefix_len=4)
+        orig = gen.state_dict()
+        wrapped = {f"transformer.blocks.0._orig_mod.{k[len('transformer.blocks.0.'):]}"
+                   if k.startswith("transformer.blocks.0.") else k: v
+                   for k, v in orig.items()}
+        cleaned = strip_orig_mod_prefix(wrapped)
+        self.assertEqual(set(cleaned.keys()), set(orig.keys()))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "compiled.pt"
+            torch.save({"model": wrapped, "step": 5}, p)
+            load_checkpoint(p, model=gen, strict=True)
+
+    def test_extract_fields_prevents_alpaca_leak_and_compacts_thai_func_schema(self):
+        alpaca = {
+            "instruction": "Write add(a, b)",
+            "input": "2, 3",
+            "output": "def add(a, b):\n    return a + b",
+            "prompt": "Below is an instruction...\n### Output:\ndef add(a, b):\n    return a + b",
+        }
+        p, _, a = _extract_fields(alpaca)
+        self.assertNotIn("def add", p)
+        self.assertIn("Write add(a, b)", p)
+        self.assertIn("def add(a, b):", a)
+
+        func_msg = {
+            "messages": [
+                {"role": "system", "content": "You are an expert AI assistant...\n<|functions_schema|>\ndef notify(x): pass\n<|/functions_schema|>"},
+                {"role": "user", "content": "แจ้งเตือนทีม"},
+                {"role": "assistant", "content": "```python\nnotify('team')\n```"},
+            ]
+        }
+        p2, _, a2 = _extract_fields(func_msg)
+        self.assertTrue(p2.startswith("แจ้งเตือนทีม"))
+        self.assertNotIn("You are an expert AI assistant", p2)
+        self.assertIn("def notify(x): pass", p2)
+        self.assertIn("notify('team')", a2)
+
+    def test_rmsnorm_preserves_bf16_and_block_diag_matches_dense(self):
+        from models.common import RMSNorm
+        norm = RMSNorm(16)
+        xb = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+        yb = norm(xb)
+        self.assertEqual(yb.dtype, torch.bfloat16)
+
+        for query_l0, l0_ar, p_len, with_pad in (
+            (False, False, 1, False),
+            (True, False, 4, True),
+            (True, True, 4, True),
+        ):
+            _, gen, _ = _make_tiny_vqvae_and_gen(query_level0=query_l0, predict_level0=False, l0_ar=l0_ar, prefix_len=p_len)
+            gen.eval()
+            t_len = sum(gen.levels) if query_l0 else sum(gen.levels[1:])
+            x = torch.randn(2, p_len + t_len, 16)
+            pmask = torch.tensor([[False, False, True, True], [False, False, False, True]]) if with_pad else None
+            with torch.no_grad():
+                out_fast = gen(x, prefix_pad_mask=pmask)
+                gen.attn_pattern = "dense_ref"
+                out_ref = gen(x, prefix_pad_mask=pmask)
+            self.assertLess((out_fast - out_ref).abs().max().item(), 1e-5)
+
+    def test_l0_ar_no_future_leak_with_post_upsample_conv(self):
+        from models.next_concept import NextConceptTransformer
+        from models.vqvae import VQVAE
+        levels = [3, 6]
+        vq_vocab = [16, 16]
+        vqvae = VQVAE(
+            in_vocab_size=32, context_length=6, embed_dim=16, vqvae_vocab_size=vq_vocab,
+            n_layers=2, dec_layers=1, compression_factor=1, dropout=0.0,
+            vector_quantizer_config=OmegaConf.create({
+                "clss": "multiscale_residual_vector_quantizer", "decay": 0.99, "commitment_cost": 0.25,
+                "levels": {"use_manual_levels": True, "manual_levels": levels},
+            }),
+        )
+        mcfg = OmegaConf.create({
+            "n_layer": 2, "n_head": 2, "bias": True, "dropout": 0.0, "n_embd": 16,
+            "context_length": 10, "prefix_len": 4, "raw_token_prefix": True,
+            "prefix_eos_token_id": 0, "prefix_pad_token_id": 1, "vocab_size": vq_vocab,
+            "predict_level0": False, "query_level0": True, "l0_autoregressive": True,
+            "attn_pattern": "block_diagonal", "use_positional_encoding": True, "use_level_encoding": True,
+            "use_rope": True, "rope_base": 10000, "use_qk_norm": True, "use_flex_attention": False,
+            "post_upsample_conv": {"enabled": True, "kernel_size": 3},
+            "tie_heads_to_codebook": False,
+        })
+        gen = NextConceptTransformer(vqvae_local=vqvae, config=mcfg).eval()
+        with torch.no_grad():
+            # Give conv non-zero weights so any accidental conv at level 0 would leak future tokens.
+            torch.nn.init.normal_(gen.post_upsample_convs[0].weight, std=0.5)
+            x1 = torch.randn(1, 4 + 9, 16)
+            x2 = x1.clone()
+            x2[:, 4 + 1, :] += 10.0  # mutate level-0 pos 1 (future relative to pos 0)
+            out1 = gen(x1)
+            out2 = gen(x2)
+        self.assertLess((out1[:, 0, :] - out2[:, 0, :]).abs().max().item(), 1e-5)
+
+    def test_extract_answer_handles_truncated_answer_and_think_tags(self):
+        from scripts.eval_thai_code import _extract_answer
+        txt = "<|think|>วิเคราะห์โจทย์ภาษาไทย<|/think|>\n<|answer|>\ndef f(x):\n    return x * 2"
+        ans = _extract_answer(txt)
+        self.assertNotIn("<|think|>", ans)
+        self.assertTrue(ans.startswith("def f(x):"))
+        txt2 = "<|think|>คิด<|/think|>\ndef g():\n    return 1"
+        ans2 = _extract_answer(txt2)
+        self.assertNotIn("<|think|>", ans2)
+        self.assertTrue(ans2.startswith("def g():"))
 
 
 if __name__ == "__main__":

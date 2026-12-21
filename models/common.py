@@ -48,9 +48,12 @@ class RMSNorm(nn.Module):
 
     def forward(self, x):
         orig_dtype = x.dtype
+        if hasattr(F, "rms_norm"):
+            w = self.weight if self.weight.dtype == orig_dtype else self.weight.to(orig_dtype)
+            return F.rms_norm(x, self.weight.shape, w, self.eps)
         x_f = x.float()
         rms = x_f.pow(2).mean(dim=-1, keepdim=True).add_(self.eps).rsqrt_()
-        return (x_f * rms).to(orig_dtype) * self.weight
+        return (x_f * rms * self.weight.float()).to(orig_dtype)
 
 class SelfAttention(nn.Module):
 
@@ -85,7 +88,7 @@ class SelfAttention(nn.Module):
 
 
     def forward(self, x, attn_mask=None, rope_cos_sin=None, block_mask=None,
-                past_kv=None, return_kv=False):
+                past_kv=None, return_kv=False, block_diag_spec=None):
         """Explicit prefix K/V is request-local and never mutates the legacy cache."""
         B, T, C = x.size()
         q, k, v = self.c_attn(x).split([self.n_embd, self._kv_dim, self._kv_dim], dim=2)
@@ -127,9 +130,37 @@ class SelfAttention(nn.Module):
                 q = q.to(v.dtype)
                 k = k.to(v.dtype)
             y = _flex_attention(q, k, v, block_mask=block_mask)
+        elif block_diag_spec is not None and not stateful and previous is None and not return_kv:
+            # Exact block-diagonal fast path: prefix attends to prefix, each level k attends to [prefix, level k].
+            # Eliminates the dense [1, 1, S, S] mask (~4-6x fewer attention FLOPs) and unlocks FlashAttention-2.
+            P, levels_target, level_pad_biases, l0_ar_mask = block_diag_spec
+            dp = self.dropout if self.training else 0.0
+            qp, kp, vp = q[:, :, :P], k[:, :, :P], v[:, :, :P]
+            p_mask = level_pad_biases[0] if level_pad_biases is not None else None
+            if p_mask is not None and p_mask.dtype != q.dtype:
+                p_mask = p_mask.to(q.dtype)
+            outs = [F.scaled_dot_product_attention(qp, kp, vp, attn_mask=p_mask, dropout_p=dp, is_causal=False)]
+            off = P
+            for i, lk in enumerate(levels_target):
+                qk = q[:, :, off:off + lk]
+                kk = torch.cat([kp, k[:, :, off:off + lk]], dim=2)
+                vk = torch.cat([vp, v[:, :, off:off + lk]], dim=2)
+                if i == 0 and l0_ar_mask is not None:
+                    mk = l0_ar_mask if l0_ar_mask.dtype == q.dtype else l0_ar_mask.to(q.dtype)
+                elif level_pad_biases is not None:
+                    mk = level_pad_biases[i + 1]
+                    if mk.dtype != q.dtype:
+                        mk = mk.to(q.dtype)
+                else:
+                    mk = None
+                outs.append(F.scaled_dot_product_attention(qk, kk, vk, attn_mask=mk, dropout_p=dp, is_causal=False))
+                off += lk
+            y = torch.cat(outs, dim=2)
         else:
             # Causal only for multiple tokens with no explicit mask; a cached single token sees all.
             use_causal = True if attn_mask is None and T > 1 else False
+            if attn_mask is not None and attn_mask.is_floating_point() and attn_mask.dtype != q.dtype:
+                attn_mask = attn_mask.to(q.dtype)
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=self.dropout if self.training else 0, is_causal=use_causal)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
 
@@ -199,8 +230,8 @@ class Block(nn.Module):
         return h
 
     def forward(self, x, attn_mask=None, rope_cos_sin=None, block_mask=None,
-                past_kv=None, return_kv=False):
-        kv = dict(past_kv=past_kv, return_kv=return_kv)
+                past_kv=None, return_kv=False, block_diag_spec=None):
+        kv = dict(past_kv=past_kv, return_kv=return_kv, block_diag_spec=block_diag_spec)
         if self.parallel_block:
             n = self.ln_1(x)
             a = self.attn(n, attn_mask, rope_cos_sin=rope_cos_sin, block_mask=block_mask, **kv)

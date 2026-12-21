@@ -25,6 +25,7 @@ def build_parser():
     parser.add_argument('--top-k', type=int)
     parser.add_argument('--top-p', type=float)
     parser.add_argument('--cfg', type=float, help='classifier-free guidance scale')
+    parser.add_argument('--soft-entropy-threshold', type=float, help='override generation.soft_entropy_threshold in [0, 1]')
     add_speed_args(parser)
     return parser
 

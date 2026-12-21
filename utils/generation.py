@@ -10,6 +10,7 @@ from tokenization.vqvae_tokenizer import VQVAETokenizer
 from utils.fast_generation import CUDAGraphRunner, enable_resize_matmuls, fuse_token_picker
 from utils.inference import positive_temperature
 from utils.misc import default_device, wide_float
+from utils.train_utils import strip_orig_mod_prefix
 
 
 def make_token_picker(frequency, deficit, adjacency, allowance):
@@ -69,25 +70,32 @@ class Generator:
         self.model = NextConceptTransformer(vqvae_local=codec, config=config.model).to(self.device).eval()
         checkpoint = torch.load(self.checkpoint_dir / config.checkpoints.generator,
                                 map_location='cpu', weights_only=True)
-        self.model.load_state_dict(checkpoint['model'], strict=True)
+        self.model.load_state_dict(strip_orig_mod_prefix(checkpoint['model']), strict=True)
 
         def tensor(spec):
             path, _, reference = str(spec).partition(':')
             value = checkpoint if path == config.checkpoints.generator else torch.load(
                 self.checkpoint_dir / path, map_location='cpu', weights_only=True)
             for key in reference.split('.') if reference else []:
+                if not isinstance(value, dict) or key not in value:
+                    return None
                 value = value[key]
             return value.to(self.device, wide_dtype)
 
         settings = config.generation
         self.allowance = tensor(settings.frequency_allowance) if settings.get('frequency_allowance') else None
+        if settings.get('frequency_allowance') and self.allowance is None:
+            print(f"warning: optional frequency_allowance '{settings.frequency_allowance}' not found; continuing without it")
         level0_spec = settings.get('level0_unigram')
         if not level0_spec:
             # Convenience fallback for locally assembled models.
             default_unigram = self.checkpoint_dir / 'level0_unigram.pt'
             if default_unigram.exists():
                 level0_spec = 'level0_unigram.pt:level0_unigram'
-        self.initial_probabilities = tensor(level0_spec).float() if level0_spec else None
+        l0_t = tensor(level0_spec) if level0_spec else None
+        if level0_spec and l0_t is None:
+            print(f"warning: optional level0_unigram '{level0_spec}' not found; continuing without it")
+        self.initial_probabilities = l0_t.float() if l0_t is not None else None
         self.eos = self.tokenizer.pre_tokenizer.eos_token_id
         self.pad = self.tokenizer.pre_tokenizer.pad_token_id
         # Existing evaluation configs retain their FLM compatibility default.

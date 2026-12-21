@@ -209,7 +209,8 @@ def _grpo_step(
         ref_lp = compute_sequence_code_logprobs(ref_model, vqvae, prefix_batch, pad_mask, code_idx, cfg, layout) if ref_model is not None else new_lp.detach()
 
     # Exact GRPO-style objective (on-policy single update per rollout + unbiased positive KL estimator).
-    ratio_kl = torch.exp((ref_lp - new_lp).clamp(-10.0, 10.0)) - (ref_lp - new_lp) - 1.0
+    log_r = (ref_lp - new_lp).clamp(-10.0, 10.0)
+    ratio_kl = torch.exp(log_r) - log_r - 1.0
     loss = -(adv.detach() * new_lp).mean() + kl_beta * ratio_kl.mean()
     return loss, {
         "reward_mean": float(rewards.mean().item()),
@@ -226,7 +227,7 @@ def main():
     ap.add_argument("--config", required=True)
     ap.add_argument("--generator-ckpt", required=True)
     ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--problems-jsonl", default="eval_data/thai_code_pass1.jsonl")
+    ap.add_argument("--problems-jsonl", default="eval_data/thai_code_rl_train.jsonl")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--group-size", type=int, default=8)
@@ -255,7 +256,8 @@ def main():
 
     model_cfg = OmegaConf.create(OmegaConf.to_container(cfg.model, resolve=True))
     policy = NextConceptTransformer(vqvae_local=vqvae, config=model_cfg).to(device)
-    load_checkpoint(resolve_path(root, args.generator_ckpt), model=policy, map_location=device, strict=True)
+    gen_ckpt = load_checkpoint(resolve_path(root, args.generator_ckpt), model=policy, map_location=device, strict=True)
+    inherited_inf = gen_ckpt.get("inference") if isinstance(gen_ckpt, dict) else None
 
     ref_model = copy.deepcopy(policy).eval()
     for p in ref_model.parameters():
@@ -295,7 +297,10 @@ def main():
                 f"pass={metrics['passed']}/{args.group_size} kl={metrics['kl']:.4f}"
             )
 
-    save_checkpoint(out_dir / "generator_grpo.pt", policy, step=args.steps - 1, extra={"config": OmegaConf.to_container(cfg, resolve=True), "history": history})
+    save_extra = {"config": OmegaConf.to_container(cfg, resolve=True), "history": history}
+    if isinstance(inherited_inf, dict):
+        save_extra["inference"] = inherited_inf
+    save_checkpoint(out_dir / "generator_grpo.pt", policy, step=args.steps - 1, extra=save_extra)
     (out_dir / "grpo_metrics.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"done. saved {out_dir / 'generator_grpo.pt'}")
 

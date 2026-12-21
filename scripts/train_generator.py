@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 import torch
@@ -134,6 +135,7 @@ def compute_loss(
     layout=None,
     return_per_level: bool = False,
     training: bool = True,
+    forward_model=None,
 ):
     """Compute NCM cross-entropy loss with exact target alignment across all level modes."""
     vqvae = model.vqvae_local[0]
@@ -181,11 +183,12 @@ def compute_loss(
     else:
         target_in = ncm_in
 
+    fwd = forward_model if forward_model is not None else model
     if model.use_ctx_encoder:
-        logits = model(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask)
+        logits = fwd(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask)
     else:
         inp = torch.cat([z_prefix, target_in], dim=1)
-        logits = model(inp, prefix_pad_mask=prefix_pad_mask)
+        logits = fwd(inp, prefix_pad_mask=prefix_pad_mask)
 
     if layout is None:
         vocab_sizes, level_slices = build_target_layout(model, cfg)
@@ -238,7 +241,7 @@ def compute_loss(
 
 
 @torch.no_grad()
-def estimate_loss(model, val_data, cfg, device, *, data_mode="unconditional", eos_token_id=0, pad_id=1, layout=None):
+def estimate_loss(model, val_data, cfg, device, *, data_mode="unconditional", eos_token_id=0, pad_id=1, layout=None, forward_model=None):
     model.eval()
     losses = []
     per_level_acc: dict[str, float] = {}
@@ -260,6 +263,7 @@ def estimate_loss(model, val_data, cfg, device, *, data_mode="unconditional", eo
                 layout=layout,
                 return_per_level=True,
                 training=False,
+                forward_model=forward_model,
             )
         losses.append(float(loss.item()))
         for k, v in lvl_losses.items():
@@ -317,7 +321,9 @@ def main():
     ap.add_argument("--init-from", default=None,
                     help="initialize matching weights from a base generator checkpoint (e.g. Stage 2 -> Stage 3 conditional SFT)")
     ap.add_argument("--compile", action="store_true",
-                    help="compile generator transformer blocks with torch.compile (recommended on A100/G4)")
+                    help="compile generator with torch.compile (recommended on Linux A100/G4)")
+    ap.add_argument("--compile-mode", choices=("full", "blocks"), default="full",
+                    help="full: compile entire forward pass (more fusion, clean state_dict); blocks: compile each transformer block")
     args = ap.parse_args()
     if args.resume and args.init_from:
         raise ValueError("Use either --resume or --init-from, not both")
@@ -332,6 +338,9 @@ def main():
 
     set_seed(int(cfg.train.get("seed", 1337)))
     device = get_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     print(f"device={device} mode={data_mode}")
@@ -353,26 +362,24 @@ def main():
             print(f"preloaded train_data ({len(train_data):,} tok) on {train_data.device}, val_data on {val_data.device}")
 
     model, vqvae = build_model(cfg, device, root)
-    if args.compile and device.type == "cuda":
-        try:
-            model.transformer.blocks = torch.nn.ModuleList(
-                [torch.compile(block) for block in model.transformer.blocks]
-            )
-            print("compiled transformer blocks with torch.compile")
-        except Exception as e:
-            print(f"warning: torch.compile disabled ({e})")
     layout = build_target_layout(model, cfg)
-    optimizer = torch.optim.AdamW(
-        (p for p in model.parameters() if p.requires_grad),
+    adamw_kwargs = dict(
         lr=float(cfg.train.lr),
         betas=(0.9, 0.95),
         weight_decay=float(cfg.train.weight_decay),
+    )
+    if device.type == "cuda":
+        adamw_kwargs["fused"] = True
+    optimizer = torch.optim.AdamW(
+        (p for p in model.parameters() if p.requires_grad),
+        **adamw_kwargs,
     )
     use_scaler = device.type == "cuda" and bool(cfg.train.amp) and str(cfg.train.amp_dtype) == "fp16"
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     ema_decay = float(cfg.train.get("ema_decay", 0.0) or 0.0)
-    ema = EMA(model, decay=ema_decay) if ema_decay > 0.0 else None
+    ema_warmup = bool(cfg.train.get("ema_warmup", True))
+    ema = EMA(model, decay=ema_decay, warmup=ema_warmup) if ema_decay > 0.0 else None
 
     start_step = 0
     history = []
@@ -389,7 +396,7 @@ def main():
         init_path = resolve_path(root, args.init_from)
         xfer = init_generator_from_checkpoint(init_path, model, cfg, map_location=device)
         if ema is not None:
-            ema = EMA(model, decay=ema_decay)
+            ema = EMA(model, decay=ema_decay, warmup=ema_warmup)
         print(
             f"initialized from {init_path}: loaded={xfer['loaded_count']} "
             f"shifted={xfer['shifted_count']} (query_l0: {xfer['src_query_level0']}->{xfer['dst_query_level0']}) "
@@ -404,6 +411,22 @@ def main():
             preview = ", ".join(f"{k}:{s1}->{s2}" for k, s1, s2 in xfer["skipped_mismatched"][:6])
             print(f"  skipped mismatched: {preview}")
 
+    forward_model = model
+    if args.compile and device.type == "cuda":
+        # Compile AFTER checkpoint loading so state_dict keys always match cleanly.
+        try:
+            if args.compile_mode == "full":
+                forward_model = torch.compile(model)
+                print("compiled full generator forward pass with torch.compile")
+            else:
+                model.transformer.blocks = torch.nn.ModuleList(
+                    [torch.compile(block) for block in model.transformer.blocks]
+                )
+                print("compiled transformer blocks with torch.compile")
+        except Exception as e:
+            forward_model = model
+            print(f"warning: torch.compile disabled ({e})")
+
     grad_accum = int(cfg.train.grad_accum)
     total_steps = int(cfg.train.max_steps)
     log_every = int(cfg.train.log_every)
@@ -413,6 +436,7 @@ def main():
     model.train()
     optimizer.zero_grad(set_to_none=True)
     running = 0.0
+    t_log = time.perf_counter()
     for step in range(start_step, total_steps):
         lr = cosine_lr(step, total_steps, float(cfg.train.lr), float(cfg.train.min_lr), int(cfg.train.warmup_steps))
         set_lr(optimizer, lr)
@@ -433,6 +457,7 @@ def main():
                     eos_token_id=eos_id,
                     layout=layout,
                     training=True,
+                    forward_model=forward_model,
                 ) / grad_accum
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -454,9 +479,12 @@ def main():
             ema.update(model)
 
         if (step + 1) % log_every == 0:
+            now = time.perf_counter()
+            s_per_step = (now - t_log) / log_every
+            t_log = now
             avg = running / log_every
-            print(f"step {step+1}/{total_steps} lr={lr:.6g} loss={avg:.4f}")
-            history.append({"step": step + 1, "lr": lr, "train_loss": avg})
+            print(f"step {step+1}/{total_steps} lr={lr:.6g} loss={avg:.4f} ({s_per_step:.2f}s/step)")
+            history.append({"step": step + 1, "lr": lr, "train_loss": avg, "sec_per_step": round(s_per_step, 4)})
             running = 0.0
 
         if (step + 1) % eval_every == 0 or step + 1 == total_steps:
@@ -470,6 +498,7 @@ def main():
                 eos_token_id=eos_id,
                 pad_id=pad_id,
                 layout=layout,
+                forward_model=forward_model,
             )
             val_loss = float(metrics["val_loss"])
             lvl_str = " ".join(f"{k}={v:.2f}" for k, v in metrics.get("val_loss_per_level", {}).items())
@@ -478,18 +507,21 @@ def main():
             history.append({"step": step + 1, "ema": ema is not None, **metrics})
             if val_loss < best_val:
                 best_val = val_loss
+                # Keep generator_best.pt lean (inference / --init-from weights only; no optimizer/scaler/duplicate ema).
+                t_save = time.perf_counter()
                 extra = {
                     "config": OmegaConf.to_container(cfg, resolve=True),
                     "history": history,
                     "best_val_loss": best_val,
+                    "is_ema_weights": ema is not None,
                 }
-                if ema is not None:
-                    extra["ema"] = ema.state_dict()
-                save_checkpoint(out_dir / "generator_best.pt", model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
+                save_checkpoint(out_dir / "generator_best.pt", model, optimizer=None, step=step, extra=extra, scaler=None)
+                print(f"saved {out_dir / 'generator_best.pt'} ({time.perf_counter()-t_save:.1f}s)")
             if backup is not None:
                 ema.restore(model, backup)
 
         if (step + 1) % save_every == 0 or step + 1 == total_steps:
+            t_save = time.perf_counter()
             ckpt_path = out_dir / f"generator_step_{step+1}.pt"
             extra = {
                 "config": OmegaConf.to_container(cfg, resolve=True),
@@ -499,12 +531,13 @@ def main():
             if ema is not None:
                 extra["ema"] = ema.state_dict()
             save_checkpoint(ckpt_path, model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
-            save_checkpoint(out_dir / "generator.pt", model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
+            if bool(cfg.train.get("mirror_latest_checkpoint", False)):
+                save_checkpoint(out_dir / "generator.pt", model, optimizer=optimizer, step=step, extra=extra, scaler=scaler)
             keep_k = int(cfg.train.get("keep_last_k", 2))
             prune_step_checkpoints(out_dir, "generator", keep_last_k=keep_k)
-            print(f"saved {ckpt_path}")
+            print(f"saved {ckpt_path} ({time.perf_counter()-t_save:.1f}s)")
 
-    # Bundle inference stats (level0_unigram / token_unigram) into final generator.pt (and EMA export if enabled).
+    # Bundle inference stats (level0_unigram / token_unigram) into final checkpoint without redundant Drive writes.
     inf_stats = build_inference_stats(vqvae, train_data, data_mode, cfg, device)
     final_extra = {
         "config": OmegaConf.to_container(cfg, resolve=True),
@@ -513,12 +546,16 @@ def main():
         "inference": inf_stats,
     }
     if ema is not None:
-        final_extra["ema"] = ema.state_dict()
         backup = ema.apply_to(model)
-        save_checkpoint(out_dir / "generator_ema.pt", model, optimizer=None, step=total_steps - 1, extra=final_extra)
         if bool(cfg.train.get("save_ema_as_default", True)):
+            final_extra["is_ema_weights"] = True
             save_checkpoint(out_dir / "generator.pt", model, optimizer=None, step=total_steps - 1, extra=final_extra)
+        else:
+            save_checkpoint(out_dir / "generator_ema.pt", model, optimizer=None, step=total_steps - 1, extra=final_extra)
         ema.restore(model, backup)
+        if not bool(cfg.train.get("save_ema_as_default", True)):
+            final_extra["ema"] = ema.state_dict()
+            save_checkpoint(out_dir / "generator.pt", model, optimizer=optimizer, step=total_steps - 1, extra=final_extra, scaler=scaler)
     else:
         save_checkpoint(out_dir / "generator.pt", model, optimizer=optimizer, step=total_steps - 1, extra=final_extra, scaler=scaler)
 

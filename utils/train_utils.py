@@ -184,23 +184,43 @@ def sample_conditional_batch(dataset: dict, batch_size: int, device, pad_id: int
 
 
 class EMA:
-    """Simple exponential moving average of trainable model parameters."""
+    """Exponential moving average of trainable model parameters with optional decay warmup."""
 
-    def __init__(self, model, decay: float = 0.999):
+    def __init__(self, model, decay: float = 0.999, warmup: bool = True):
         self.decay = float(decay)
+        self.warmup = bool(warmup)
+        self.num_updates = 0
         self.shadow = {
             name: param.detach().clone().float()
             for name, param in model.named_parameters()
             if param.requires_grad
         }
 
+    def current_decay(self) -> float:
+        if not self.warmup:
+            return self.decay
+        return min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+
     @torch.no_grad()
     def update(self, model):
-        d = self.decay
+        self.num_updates += 1
+        d = self.current_decay()
+        shadows = []
+        params = []
         for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
-            self.shadow[name].mul_(d).add_(param.detach().float(), alpha=1.0 - d)
+            shadows.append(self.shadow[name])
+            params.append(param.detach())
+        if not shadows:
+            return
+        if all(s.dtype == p.dtype and s.device == p.device for s, p in zip(shadows, params)):
+            torch._foreach_mul_(shadows, d)
+            torch._foreach_add_(shadows, params, alpha=1.0 - d)
+        else:
+            torch._foreach_mul_(shadows, d)
+            for s, p in zip(shadows, params):
+                s.add_(p.float(), alpha=1.0 - d)
 
     def apply_to(self, model):
         backup = {}
@@ -219,16 +239,25 @@ class EMA:
                     param.copy_(backup[name])
 
     def state_dict(self):
-        return {"decay": self.decay, "shadow": self.shadow}
+        return {
+            "decay": self.decay,
+            "warmup": self.warmup,
+            "num_updates": self.num_updates,
+            "shadow": self.shadow,
+        }
 
     def load_state_dict(self, state):
         if not state:
             return
         self.decay = float(state.get("decay", self.decay))
+        self.warmup = bool(state.get("warmup", self.warmup))
+        # Older checkpoints lacked num_updates; default high so resumed EMA stays at full decay.
+        self.num_updates = int(state.get("num_updates", 1_000_000))
         shadow = state.get("shadow", {})
         for k, v in shadow.items():
-            if k in self.shadow:
-                self.shadow[k].copy_(v.to(self.shadow[k].device, dtype=self.shadow[k].dtype))
+            clean_k = _strip_orig_mod_key(k)
+            if clean_k in self.shadow:
+                self.shadow[clean_k].copy_(v.to(self.shadow[clean_k].device, dtype=self.shadow[clean_k].dtype))
 
 
 def compute_level0_unigram(model, data, batch_size, seq_len, device, num_batches=64):
@@ -260,10 +289,22 @@ def load_yaml(path):
     return OmegaConf.load(path)
 
 
+def _strip_orig_mod_key(key: str) -> str:
+    """Remove torch.compile wrapper segments (._orig_mod.) from a state_dict key."""
+    return key.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+
+
+def strip_orig_mod_prefix(state: dict) -> dict:
+    """Return a state_dict with torch.compile `_orig_mod.` prefixes stripped."""
+    if not any("_orig_mod." in k for k in state.keys()):
+        return state
+    return {_strip_orig_mod_key(k): v for k, v in state.items()}
+
+
 def save_checkpoint(path: Path, model, optimizer=None, step=0, extra=None, scaler=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "model": model.state_dict(),
+        "model": strip_orig_mod_prefix(model.state_dict()),
         "step": int(step),
     }
     if optimizer is not None:
@@ -306,6 +347,7 @@ def prune_step_checkpoints(out_dir: Path, prefix: str, keep_last_k: int = 2) -> 
 def load_checkpoint(path: Path, model=None, optimizer=None, map_location="cpu", strict=True, scaler=None):
     ckpt = torch.load(path, map_location=map_location, weights_only=True)
     state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    state = strip_orig_mod_prefix(state)
     if model is not None:
         model.load_state_dict(state, strict=strict)
     if optimizer is not None and isinstance(ckpt, dict) and "optimizer" in ckpt:
@@ -353,6 +395,7 @@ def init_generator_from_checkpoint(path: Path, model, dst_cfg, map_location="cpu
     """Initialize generator weights from a base checkpoint, safely shifting level-indexed modules."""
     ckpt = torch.load(path, map_location=map_location, weights_only=True)
     src_state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    src_state = strip_orig_mod_prefix(src_state)
     src_cfg = ckpt.get("config") if isinstance(ckpt, dict) else None
     src_model_cfg = (src_cfg or {}).get("model", {}) if isinstance(src_cfg, dict) else {}
 

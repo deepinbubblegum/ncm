@@ -62,11 +62,16 @@ def main():
         import torch
         g_ckpt = torch.load(resolve_path(root, args.generator_ckpt), map_location="cpu", weights_only=True)
         inf = g_ckpt.get("inference") if isinstance(g_ckpt, dict) else None
-        if isinstance(inf, dict):
-            if "level0_unigram" in inf and not cfg.generation.get("level0_unigram"):
-                cfg.generation["level0_unigram"] = "generator.pt:inference.level0_unigram"
-            if "token_unigram" in inf and not cfg.generation.get("frequency_allowance"):
-                cfg.generation["frequency_allowance"] = "generator.pt:inference.token_unigram"
+        has_tok_u = isinstance(inf, dict) and "token_unigram" in inf
+        has_l0_u = isinstance(inf, dict) and "level0_unigram" in inf
+        if has_l0_u and not cfg.generation.get("level0_unigram"):
+            cfg.generation["level0_unigram"] = "generator.pt:inference.level0_unigram"
+        if has_tok_u and not cfg.generation.get("frequency_allowance"):
+            cfg.generation["frequency_allowance"] = "generator.pt:inference.token_unigram"
+        # Avoid dangling reference if model.yaml points to generator.pt:inference.token_unigram on an early/GRPO ckpt.
+        if str(cfg.generation.get("frequency_allowance") or "") == "generator.pt:inference.token_unigram" and not has_tok_u:
+            print("warning: generator checkpoint lacks inference.token_unigram; clearing frequency_allowance")
+            cfg.generation["frequency_allowance"] = None
     except Exception as e:
         print(f"warning: could not inspect generator inference stats: {e}")
 

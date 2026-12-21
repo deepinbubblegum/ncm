@@ -31,6 +31,7 @@ from tokenization.bpe_tokenizer import (
     BPETokenizer,
     LEGACY_GPT2_PRETOKENIZE_PATTERN,
     THAI_CODE_PRETOKENIZE_PATTERN,
+    THAI_CODE_V2_PRETOKENIZE_PATTERN,
 )
 
 
@@ -60,7 +61,55 @@ def _extract_fields(obj: dict) -> tuple[str, str, str]:
                 user_txt = content
             elif role == "assistant" and content:
                 asst_txt = content
-        prompt = ("\n".join(sys_parts) + "\n\n" + user_txt).strip() if sys_parts and user_txt else user_txt
+        if sys_parts and user_txt:
+            sys_joined = "\n".join(sys_parts)
+            if "<|functions_schema|>" in sys_joined:
+                # Keep the Thai user request first so prefix truncation never drops the task itself,
+                # and compact function definitions (drop verbose :param/:return docstring lines).
+                _, _, after_schema = sys_joined.partition("<|functions_schema|>")
+                for end_tag in ("<|end_functions_schema|>", "<|/functions_schema|>"):
+                    if end_tag in after_schema:
+                        after_schema = after_schema.split(end_tag, 1)[0]
+                schema_body = after_schema.strip()
+                def _compact_schema(raw: str) -> str:
+                    out_lines = []
+                    in_doc = False
+                    doc_delim = ""
+                    doc_kept = False
+                    for ln in raw.splitlines():
+                        s = ln.strip()
+                        if not s:
+                            continue
+                        if not in_doc and (s.startswith('"""') or s.startswith("'''")):
+                            doc_delim = s[:3]
+                            rest = s[3:]
+                            if doc_delim in rest:
+                                summary = rest.split(doc_delim, 1)[0].strip()
+                                if summary:
+                                    out_lines.append(f"    # {summary[:100]}")
+                                continue
+                            in_doc = True
+                            doc_kept = False
+                            summary = rest.strip()
+                            if summary and not summary.startswith(":"):
+                                out_lines.append(f"    # {summary[:100]}")
+                                doc_kept = True
+                            continue
+                        if in_doc:
+                            if doc_delim in s:
+                                in_doc = False
+                            elif not doc_kept and not s.startswith(":"):
+                                out_lines.append(f"    # {s[:100]}")
+                                doc_kept = True
+                            continue
+                        out_lines.append(ln.rstrip())
+                    return "\n".join(out_lines)
+                compact = _compact_schema(schema_body)
+                prompt = f"{user_txt}\n\n# Functions\n{compact}".strip() if compact else user_txt
+            else:
+                prompt = f"{sys_joined}\n\n{user_txt}".strip()
+        else:
+            prompt = user_txt
         think = ""
         answer_str = asst_txt
         if "<think>" in answer_str and "</think>" in answer_str:
@@ -70,13 +119,18 @@ def _extract_fields(obj: dict) -> tuple[str, str, str]:
                 answer_str = m.group(2).strip()
         return prompt, think, answer_str
 
-    prompt = (
-        obj.get("prompt")
-        or obj.get("question")
-        or obj.get("instruction")
-        or obj.get("problem")
-        or ""
-    )
+    # Prefer `instruction` over `prompt` when `output` is present (Alpaca datasets often embed
+    # the full `### Output: ...` answer inside `prompt`, which would leak the answer!).
+    if obj.get("instruction") and (obj.get("output") or obj.get("response") or obj.get("answer")):
+        prompt = obj.get("instruction")
+    else:
+        prompt = (
+            obj.get("prompt")
+            or obj.get("question")
+            or obj.get("instruction")
+            or obj.get("problem")
+            or ""
+        )
     extra_in = obj.get("input") or ""
     if extra_in:
         prompt = f"{prompt}\n{extra_in}" if prompt else str(extra_in)
@@ -129,9 +183,10 @@ def _load_tokenizer(tok_dir: Path, vocab_size: int | None):
     vocab = pickle.loads((tok_dir / f"bpe_vocab_{vs}.pickle").read_bytes())
     merges = pickle.loads((tok_dir / f"bpe_merges_{vs}.pickle").read_bytes())
     special_tokens = meta.get("special_tokens") or {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>"}
-    pattern = meta.get("pretokenize_pattern") or (
-        THAI_CODE_PRETOKENIZE_PATTERN if meta.get("pretokenizer", "thai_code") == "thai_code" else LEGACY_GPT2_PRETOKENIZE_PATTERN
-    )
+    pattern = meta.get("pretokenize_pattern") or {
+        "thai_code_v2": THAI_CODE_V2_PRETOKENIZE_PATTERN,
+        "thai_code": THAI_CODE_PRETOKENIZE_PATTERN,
+    }.get(meta.get("pretokenizer", "thai_code_v2"), LEGACY_GPT2_PRETOKENIZE_PATTERN)
     tok = BPETokenizer(vocab, merges, special_tokens=special_tokens, pretokenize_pattern=pattern)
     hf_json = tok_dir / f"tokenizer_hf_{vs}.json"
     hf_tok = None
@@ -191,6 +246,8 @@ def main():
                     help="Drop samples whose thought text has Thai alpha ratio below this threshold")
     ap.add_argument("--drop-truncated-targets", action="store_true",
                     help="Drop examples whose target exceeds target_len - 1 tokens")
+    ap.add_argument("--drop-truncated-prompts", action="store_true",
+                    help="Drop examples whose prompt exceeds prefix_len tokens")
     ap.add_argument("--seed", type=int, default=1337)
     args = ap.parse_args()
 
@@ -239,6 +296,7 @@ def main():
     dropped_empty = 0
     dropped_thai_ratio = 0
     dropped_long = 0
+    dropped_long_prompt = 0
     thought_ratios = []
     primary_count = 0
     code_count = 0
@@ -257,6 +315,9 @@ def main():
         prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
         p_ids = encode_fast(prefix_txt)
         t_ids = encode_fast(target_txt)
+        if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
+            dropped_long_prompt += 1
+            continue
         if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
             dropped_long += 1
             continue
@@ -275,6 +336,9 @@ def main():
         prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
         p_ids = encode_fast(prefix_txt)
         t_ids = encode_fast(target_txt)
+        if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
+            dropped_long_prompt += 1
+            continue
         if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
             dropped_long += 1
             continue
@@ -291,6 +355,9 @@ def main():
         prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
         p_ids = encode_fast(prefix_txt)
         t_ids = encode_fast(target_txt)
+        if args.drop_truncated_prompts and len(p_ids) > args.prefix_len:
+            dropped_long_prompt += 1
+            continue
         if args.drop_truncated_targets and len(t_ids) > max(args.target_len - 1, 0):
             dropped_long += 1
             continue
@@ -336,6 +403,7 @@ def main():
         "dropped_empty": dropped_empty,
         "dropped_thai_ratio": dropped_thai_ratio,
         "dropped_long": dropped_long,
+        "dropped_long_prompt": dropped_long_prompt,
     }
     (out_dir / "sft_meta.json").write_text(json.dumps(sft_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(sft_meta, ensure_ascii=False, indent=2))

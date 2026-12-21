@@ -33,7 +33,8 @@ def load_generation_config(path, args):
         if value:
             config[name] = str((ROOT / value).resolve())
     for name, key in [('temperature', 'temperature'), ('top_k', 'top_k'),
-                      ('top_p', 'top_p'), ('cfg', 'cfg_scale')]:
+                      ('top_p', 'top_p'), ('cfg', 'cfg_scale'),
+                      ('soft_entropy_threshold', 'soft_entropy_threshold')]:
         value = getattr(args, name, None)
         if value is not None:
             model_config.generation[key] = value
@@ -41,6 +42,9 @@ def load_generation_config(path, args):
     finite = all(math.isfinite(float(settings[key])) for key in ('temperature', 'top_p', 'cfg_scale'))
     if not finite or settings.temperature < 0 or settings.top_k < 0 or not 0 <= settings.top_p <= 1 or settings.cfg_scale < 0:
         raise ValueError('temperature, top-k and cfg must be nonnegative; top-p must be in [0, 1]')
+    soft_thr = settings.get('soft_entropy_threshold', 0.0)
+    if soft_thr is not None and (not math.isfinite(float(soft_thr)) or not 0.0 <= float(soft_thr) <= 1.0):
+        raise ValueError('soft_entropy_threshold must be in [0, 1]')
     for filename in model_config.checkpoints.values():
         target = Path(config.checkpoint_dir) / filename
         if not target.is_file():
