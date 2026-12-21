@@ -199,6 +199,23 @@ def _load_tokenizer(tok_dir: Path, vocab_size: int | None):
     return tok, hf_tok, meta
 
 
+def _is_valid_python_def(answer: str) -> bool:
+    """Return True iff answer contains a syntactically valid Python `def ...` block."""
+    import ast
+    import re
+    if not answer or "def " not in answer:
+        return False
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", answer, flags=re.DOTALL | re.IGNORECASE)
+    code = m.group(1) if m else answer
+    if "def " not in code:
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    return any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in tree.body)
+
+
 def _pad_1d(ids: list[int], length: int, pad_id: int) -> tuple[list[int], list[bool]]:
     truncated = ids[:length]
     pad_count = length - len(truncated)
@@ -252,6 +269,8 @@ def main():
                     help="Drop examples whose target exceeds target_len - 1 tokens")
     ap.add_argument("--drop-truncated-prompts", action="store_true",
                     help="Drop examples whose prompt exceeds prefix_len tokens")
+    ap.add_argument("--require-valid-python-def", action="store_true",
+                    help="Filter --hf-code-dataset to keep only AST-valid Python function definitions (`def ...`)")
     ap.add_argument("--seed", type=int, default=1337)
     args = ap.parse_args()
 
@@ -301,6 +320,7 @@ def main():
     dropped_thai_ratio = 0
     dropped_long = 0
     dropped_long_prompt = 0
+    dropped_non_def = 0
     thought_ratios = []
     primary_count = 0
     code_count = 0
@@ -337,6 +357,9 @@ def main():
         prompt, think, answer = _extract_fields(rec)
         if not prompt or not answer:
             dropped_empty += 1
+            continue
+        if args.require_valid_python_def and not _is_valid_python_def(answer):
+            dropped_non_def += 1
             continue
         prefix_txt, target_txt, raw_think = _format_pair(prompt, think, answer, tok.special_tokens)
         p_ids = encode_fast(prefix_txt)
@@ -489,6 +512,7 @@ def main():
         "dropped_thai_ratio": dropped_thai_ratio,
         "dropped_long": dropped_long,
         "dropped_long_prompt": dropped_long_prompt,
+        "dropped_non_def": dropped_non_def,
     }
     (out_dir / "sft_meta.json").write_text(json.dumps(sft_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(sft_meta, ensure_ascii=False, indent=2))

@@ -569,6 +569,55 @@ class TestThaiNCMTraining(unittest.TestCase):
         # Accept higher probe_acc within drift guard.
         self.assertTrue(is_better_polish_candidate(tags_ok_better_clean, tags_ok_clean, 0.36, 0.15))
 
+    def test_syntax_aware_adjacency_penalty_and_python_def_filter(self):
+        from types import SimpleNamespace
+        from utils.generation import build_adjacency_exempt_mask, make_token_picker
+        from scripts.polish_vqvae_sft import build_special_tag_weights
+        from scripts.prepare_sft_data import _is_valid_python_def
+
+        # Exempt whitespace & brackets, penalize repeated operators/identifiers.
+        vocab = {0: b"<|endoftext|>", 1: b"<|pad|>", 2: b"    ", 3: b")", 4: b"==", 5: b"word"}
+        fake_tok = SimpleNamespace(vocab=vocab, eos_token_id=0, pad_token_id=1)
+        mask = build_adjacency_exempt_mask(fake_tok, 6, torch.device("cpu"), torch.float32)
+        self.assertEqual(mask[0].item(), 0.0)
+        self.assertEqual(mask[1].item(), 0.0)
+        self.assertEqual(mask[2].item(), 0.0)
+        self.assertEqual(mask[3].item(), 0.0)
+        self.assertEqual(mask[4].item(), 1.0)
+        self.assertEqual(mask[5].item(), 1.0)
+
+        picker = make_token_picker(0.0, 0.0, [2.0, 2, 0.5], None, adjacency_exempt_mask=mask)
+        # Position 0 strongly prefers token 4 (`==`); position 1 slightly prefers 4 over 5.
+        logits = torch.zeros(1, 2, 6)
+        logits[0, 0, 4] = 5.0
+        logits[0, 1, 4] = 1.0
+        logits[0, 1, 5] = 0.5
+        picked = picker(logits)[0].tolist()
+        self.assertEqual(picked, [4, 5])  # `==` penalized from 1.0 -> -1.0, so 5 wins!
+
+        # Exempt `)` keeps `))` intact.
+        logits2 = torch.zeros(1, 2, 6)
+        logits2[0, 0, 3] = 5.0
+        logits2[0, 1, 3] = 1.0
+        logits2[0, 1, 5] = 0.0
+        self.assertEqual(picker(logits2)[0].tolist(), [3, 3])
+
+        # Think-specific boosts work cleanly.
+        special = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>", **THINK_SPECIAL_TOKENS}
+        sv = {i: tok.encode("utf-8") for i, tok in enumerate(special.values())}
+        sv[len(sv)] = b"x"
+        btok = BPETokenizer(sv, [], special_tokens=special, pretokenize_pattern=THAI_CODE_PRETOKENIZE_PATTERN)
+        w, _ = build_special_tag_weights(btok, len(sv), 6.0, torch.device("cpu"), pad_weight=0.05, think_start_boost=24.0, think_end_boost=16.0)
+        self.assertAlmostEqual(w[btok.special_token_ids["<|think|>"]].item(), 24.0)
+        self.assertAlmostEqual(w[btok.special_token_ids["<|/think|>"]].item(), 16.0)
+        self.assertAlmostEqual(w[btok.special_token_ids["<|answer|>"]].item(), 6.0)
+        self.assertAlmostEqual(w[btok.pad_token_id].item(), 0.05)
+
+        # Python def AST filter accepts valid def, rejects scripts & SyntaxError.
+        self.assertTrue(_is_valid_python_def("```python\ndef add(a, b):\n    return a + b\n```"))
+        self.assertFalse(_is_valid_python_def("```python\nprint(1 + 2)\n```"))
+        self.assertFalse(_is_valid_python_def("```python\ndef bad(:\n    return 1\n```"))
+
 
 if __name__ == "__main__":
     unittest.main()

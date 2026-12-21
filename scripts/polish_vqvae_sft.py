@@ -65,7 +65,15 @@ def _load_bpe(data_dir: Path, vocab_size: int) -> tuple[BPETokenizer, dict]:
     return BPETokenizer(vocab, merges, special_tokens=meta["special_tokens"], pretokenize_pattern=pat), meta
 
 
-def build_special_tag_weights(tok: BPETokenizer, vocab_size: int, boost: float, device, pad_weight: float = 1.0):
+def build_special_tag_weights(
+    tok: BPETokenizer,
+    vocab_size: int,
+    boost: float,
+    device,
+    pad_weight: float = 1.0,
+    think_start_boost: float | None = None,
+    think_end_boost: float | None = None,
+):
     w = torch.ones(int(vocab_size), dtype=torch.float32, device=device)
     boosted_ids = []
     for key, token_str in tok.special_tokens.items():
@@ -75,8 +83,13 @@ def build_special_tag_weights(tok: BPETokenizer, vocab_size: int, boost: float, 
         if key == "pad_token":
             w[int(tid)] = float(pad_weight)
             continue
-        w[int(tid)] = float(boost)
-        boosted_ids.append((key, int(tid)))
+        mult = float(boost)
+        if key == "think_start" and think_start_boost is not None:
+            mult = float(think_start_boost)
+        elif key == "think_end" and think_end_boost is not None:
+            mult = float(think_end_boost)
+        w[int(tid)] = mult
+        boosted_ids.append((key, int(tid), mult))
     return w, boosted_ids
 
 
@@ -262,10 +275,21 @@ def main():
     if sft_targets.shape[1] != ctx_len:
         raise ValueError(f"SFT target length ({sft_targets.shape[1]}) != VQ-VAE context_length ({ctx_len})")
 
-    boost = float(cfg.train.get("special_tag_loss_weight", 5.0))
-    pad_w = float(cfg.train.get("pad_loss_weight", 0.2))
-    ce_weight, boosted = build_special_tag_weights(tok, int(cfg.model.in_vocab_size), boost, device, pad_weight=pad_w)
-    print(f"Stage 1.5 VQ-VAE polish: boosted {boosted} by {boost}x (pad_loss_weight={pad_w}, max_val_ce_drift={max_val_ce_drift})")
+    boost = float(cfg.train.get("special_tag_loss_weight", 6.0))
+    think_s_boost = float(cfg.train.get("think_start_loss_weight", 24.0))
+    think_e_boost = float(cfg.train.get("think_end_loss_weight", 16.0))
+    pad_w = float(cfg.train.get("pad_loss_weight", 0.05))
+    ce_weight, boosted = build_special_tag_weights(
+        tok, int(cfg.model.in_vocab_size), boost, device,
+        pad_weight=pad_w, think_start_boost=think_s_boost, think_end_boost=think_e_boost,
+    )
+    print(f"Stage 1.5 VQ-VAE polish: boosted {boosted} (pad_loss_weight={pad_w}, max_val_ce_drift={max_val_ce_drift})")
+
+    # Separate think-containing SFT rows so non-think <|answer|> rows never drown out <|think|>.
+    think_tid = tok.special_token_ids.get("<|think|>")
+    think_targets = sft_targets[(sft_targets == int(think_tid)).any(dim=1)] if think_tid is not None else sft_targets[:0]
+    if len(think_targets) > 0:
+        print(f"Stage 1.5 VQ-VAE polish: think-balanced SFT pool {len(think_targets)}/{len(sft_targets)} rows contain <|think|>")
 
     before = verify_special_tag_recon(model, tok, ctx_len, device, freeze_vq=freeze_vq)
     before_val_ce = eval_general_ce(
@@ -313,8 +337,19 @@ def main():
         for _ in range(grad_accum):
             parts = []
             if bs_sft > 0:
-                idx = torch.randint(0, n_sft, (bs_sft,))
-                parts.append(sft_targets[idx].to(device=device, dtype=torch.long))
+                if len(think_targets) > 0 and bs_sft >= 2:
+                    bs_think = bs_sft // 2
+                    bs_any = bs_sft - bs_think
+                    idx_t = torch.randint(0, len(think_targets), (bs_think,))
+                    idx_a = torch.randint(0, n_sft, (bs_any,))
+                    parts.append(think_targets[idx_t].to(device=device, dtype=torch.long))
+                    parts.append(sft_targets[idx_a].to(device=device, dtype=torch.long))
+                elif len(think_targets) > 0:
+                    idx_t = torch.randint(0, len(think_targets), (bs_sft,))
+                    parts.append(think_targets[idx_t].to(device=device, dtype=torch.long))
+                else:
+                    idx = torch.randint(0, n_sft, (bs_sft,))
+                    parts.append(sft_targets[idx].to(device=device, dtype=torch.long))
             if bs_gen > 0:
                 parts.append(sample_batch(train_bin, bs_gen, ctx_len, device))
             x = torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]

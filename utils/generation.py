@@ -13,7 +13,31 @@ from utils.misc import default_device, wide_float
 from utils.train_utils import strip_orig_mod_prefix
 
 
-def make_token_picker(frequency, deficit, adjacency, allowance):
+_ADJ_EXEMPT_PUNCT = set("()[]{},.:;")
+
+
+def build_adjacency_exempt_mask(pre_tokenizer, vocab_size: int, device, dtype):
+    """Return [vocab_size] float mask (1.0=penalize, 0.0=exempt whitespace/newline/brackets/pad/eos)."""
+    vocab = getattr(pre_tokenizer, "vocab", None)
+    if not isinstance(vocab, dict):
+        return None
+    mask = torch.ones(int(vocab_size), dtype=dtype, device=device)
+    for tid in (getattr(pre_tokenizer, "eos_token_id", None), getattr(pre_tokenizer, "pad_token_id", None)):
+        if tid is not None and 0 <= int(tid) < int(vocab_size):
+            mask[int(tid)] = 0.0
+    for tid, raw in vocab.items():
+        if not (0 <= int(tid) < int(vocab_size)):
+            continue
+        try:
+            s = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        except Exception:
+            continue
+        if s and all(ch.isspace() or ch in _ADJ_EXEMPT_PUNCT for ch in s):
+            mask[int(tid)] = 0.0
+    return mask
+
+
+def make_token_picker(frequency, deficit, adjacency, allowance, adjacency_exempt_mask=None):
     """Build the reference decoder, also used as the fused kernel's fallback."""
     def pick(logits):
         if frequency <= 0 and not adjacency:
@@ -22,6 +46,7 @@ def make_token_picker(frequency, deficit, adjacency, allowance):
         dtype = wide_float(logits.device)
         logits = logits.to(dtype)
         allow = (allowance[:vocab] * length)[None, :] if allowance is not None else None
+        exempt = adjacency_exempt_mask[:vocab].to(device=logits.device, dtype=dtype) if adjacency_exempt_mask is not None else None
         strength = adjacency[0] if adjacency else 0.0
         window = int(adjacency[1]) if adjacency and len(adjacency) > 1 else 1
         decay = adjacency[2] if adjacency and len(adjacency) > 2 else 1.0
@@ -36,9 +61,10 @@ def make_token_picker(frequency, deficit, adjacency, allowance):
                 if deficit > 0 and allow is not None:
                     step += deficit * ((length - position) / length) * (allow - counts).clamp_min(0.0)
             for distance, token in enumerate(reversed(history[-window:])):
-                step.scatter_add_(1, token[:, None], torch.full(
-                    (batch, 1), -strength * decay ** distance,
-                    dtype=dtype, device=logits.device))
+                pen = torch.full((batch, 1), -strength * decay ** distance, dtype=dtype, device=logits.device)
+                if exempt is not None:
+                    pen = pen * exempt[token][:, None]
+                step.scatter_add_(1, token[:, None], pen)
             token = step.argmax(-1)
             output[:, position] = token
             history.append(token)
@@ -116,7 +142,11 @@ class Generator:
         frequency = float(settings.get('frequency_penalty', 0.0))
         deficit = float(settings.get('frequency_deficit', 0.0))
         adjacency = [float(v) for v in str(settings.adjacency_penalty).split(',')] if settings.get('adjacency_penalty') else None
-        picker = make_token_picker(frequency, deficit, adjacency, self.allowance)
+        exempt_mask = None
+        if adjacency and bool(settings.get('adjacency_exempt_syntax', True)):
+            in_vocab = int(config.tokenizer.vqvae.in_vocab_size)
+            exempt_mask = build_adjacency_exempt_mask(self.tokenizer.pre_tokenizer, in_vocab, self.device, wide_dtype)
+        picker = make_token_picker(frequency, deficit, adjacency, self.allowance, adjacency_exempt_mask=exempt_mask)
         self.decoder = codec.decoder
         if options.resize_matmul:
             enable_resize_matmuls(codec.vq)
@@ -141,7 +171,7 @@ class Generator:
             except Exception as e:
                 print(f"warning: torch.compile disabled due to: {e}")
                 options.compile = False
-        self.pick_tokens = fuse_token_picker(picker, frequency, deficit, adjacency, self.allowance)
+        self.pick_tokens = picker if exempt_mask is not None else fuse_token_picker(picker, frequency, deficit, adjacency, self.allowance)
         use_graphs = bool(getattr(options, "cuda_graphs", False)) and is_cuda and compiled
         if bool(getattr(options, "cuda_graphs", False)) and is_cuda and not compiled:
             print("warning: disabling CUDA graphs because compile is disabled/unavailable")
