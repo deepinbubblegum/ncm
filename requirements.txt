@@ -5,5 +5,7 @@ hydra-core
 transformers>=4.51
 huggingface_hub[cli]
 regex
+datasets
+pytest
 rouge_score
 sacrebleu

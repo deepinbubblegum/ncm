@@ -328,6 +328,13 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertEqual(extract_final_number("วิธีทำ...\n#### 18"), 18.0)
         self.assertEqual(extract_final_number("ดังนั้น \\boxed{1,250.5}"), 1250.5)
         self.assertEqual(extract_final_number("คำตอบคือ 7.5 บาท"), 7.5)
+        # Markdown bold + trailing check arithmetic must keep 7, not 10!
+        self.assertEqual(extract_final_number("คำตอบคือ **7**\nตรวจ: 7+3=10"), 7.0)
+        self.assertEqual(extract_final_number("คำตอบคือ **7**\nตรวจคำตอบ: 10"), 7.0)
+        # Never leak numbers or #### tags from inside <|think|>!
+        self.assertEqual(extract_final_number("<|think|>ตอนแรกได้ #### 99<|/think|><|answer|>คำตอบคือ 18<|/answer|>"), 18.0)
+        self.assertIsNone(extract_final_number("<|think|>ตอนแรกได้ #### 99<|/think|>"))
+        self.assertIsNone(extract_final_number("<|think|>กำลังคิด 12 + 34 = 46"))
         self.assertEqual(extract_final_number("<|think|>คิด 3+4=7<|/think|><|answer|>ได้ 7<|/answer|>"), 7.0)
         self.assertIsNone(extract_final_number("ไม่มีตัวเลขเลย"))
         self.assertTrue(numbers_match(42.0, 42.00001))
@@ -357,6 +364,19 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertAlmostEqual(rep["accuracy"], round(2 / 3, 4), places=4)
         self.assertAlmostEqual(rep["think_tag_rate"], round(2 / 3, 4), places=4)
         self.assertAlmostEqual(rep["thai_thought_pass_rate"], round(1 / 3, 4), places=4)
+
+    def test_grpo_step_uses_hard_diverse_rollouts(self):
+        import ast, inspect, textwrap
+        from scripts.train_grpo_ncm import _grpo_step
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(_grpo_step)))
+        found = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "generate":
+                for kw in node.keywords:
+                    if kw.arg == "soft_decisions":
+                        found.append(ast.literal_eval(kw.value))
+        self.assertEqual(found, [False])
 
     def test_build_code_syntax_weights(self):
         import pickle

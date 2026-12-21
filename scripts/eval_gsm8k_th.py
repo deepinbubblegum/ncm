@@ -27,8 +27,10 @@ from scripts.eval_thai_code import _extract_answer, _extract_thought, thai_alpha
 
 _NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 _BOXED_RE = re.compile(r"\\boxed\{\s*([^}]+)\s*\}")
-_HASH_ANS_RE = re.compile(r"####\s*(-?\d[\d,]*(?:\.\d+)?)")
-_THAI_ANS_RE = re.compile(r"(?:คำตอบ(?:คือ)?|ตอบ(?:ว่า)?)\s*[:=]?\s*(-?\d[\d,]*(?:\.\d+)?)")
+_HASH_ANS_RE = re.compile(r"####\s*[*_`~$\s]*(-?\d[\d,]*(?:\.\d+)?)")
+_THAI_ANS_RE = re.compile(r"(?<!ตรวจ)(?<!ตรวจคำ)(?:คำตอบ(?:คือ)?|ตอบ(?:ว่า)?)\s*[:=]?\s*[*_`~$\s]*(-?\d[\d,]*(?:\.\d+)?)")
+_THINK_SPAN_RE = re.compile(r"(?:<\|think\|>.*?<\|/think\|>|<think>.*?</think>)", re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"(?:<\|think\|>|<think>).*$", re.DOTALL)
 
 
 def normalize_number(raw: str | None) -> float | None:
@@ -45,16 +47,21 @@ def normalize_number(raw: str | None) -> float | None:
 
 
 def extract_final_number(text: str) -> float | None:
-    """Extract final numeric answer robustly from ####, \\boxed{}, Thai answer phrase, or last number."""
+    """Extract final numeric answer from the answer span only (never from <|think|>)."""
     if not text:
         return None
+    ans = _extract_answer(text)
+    # If the output had no <|answer|> tag and only contained a <think> span, strip it first.
+    ans = _THINK_SPAN_RE.sub("", ans)
+    ans = _UNCLOSED_THINK_RE.sub("", ans).strip()
+    if not ans:
+        return None
     for pat in (_HASH_ANS_RE, _BOXED_RE, _THAI_ANS_RE):
-        matches = pat.findall(text)
+        matches = pat.findall(ans)
         if matches:
             val = normalize_number(matches[-1])
             if val is not None:
                 return val
-    ans = _extract_answer(text)
     nums = _NUM_RE.findall(ans)
     if nums:
         return normalize_number(nums[-1])

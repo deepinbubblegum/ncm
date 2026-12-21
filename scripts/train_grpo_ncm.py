@@ -206,7 +206,10 @@ def _grpo_step(
             temperature=temperature,
             top_k=40,
             top_p=0.95,
-            soft_decisions=True,
+            # Must stay hard (soft_decisions=False): soft_decisions=True with thr=0.0 feeds
+            # identical deterministic expectations across all G rollouts (zero variance -> adv=0)
+            # and mismatches compute_sequence_code_logprobs, which uses hard idx_to_ncm_input(code_idx).
+            soft_decisions=False,
             soft_entropy_threshold=0.0,
             use_kv_cache=True,
             return_latent=True,
