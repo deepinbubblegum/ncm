@@ -405,6 +405,12 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertEqual(inf_sig["r_sig"], 0.3)
 
         # Pass@k: first sample fails, second sample passes -> pass@1=0.0, pass@k=1.0
+        from scripts.generate_two_stage import expand_records_for_k
+        exp = expand_records_for_k([{"id": "p0"}, {"id": "p1"}], 3)
+        self.assertEqual([(oi, si, r["id"]) for oi, si, r in exp], [
+            (0, 0, "p0"), (0, 1, "p0"), (0, 2, "p0"),
+            (1, 0, "p1"), (1, 1, "p1"), (1, 2, "p1"),
+        ])
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             bench = d / "bench.jsonl"

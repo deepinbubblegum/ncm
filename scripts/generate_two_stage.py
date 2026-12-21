@@ -73,6 +73,16 @@ def format_combined_output(think_body: str, answer_body: str, special_tokens: di
     return f"{think_s}\n{think_body}\n{think_e}\n{ans_s}\n{answer_body}\n{ans_e}"
 
 
+def expand_records_for_k(records: list[dict], num_samples: int) -> list[tuple[int, int, dict]]:
+    """Expand records into `(orig_idx, sample_idx, rec)` pairs for parallel pass@k sampling."""
+    k = max(1, int(num_samples))
+    expanded: list[tuple[int, int, dict]] = []
+    for orig_idx, rec in enumerate(records):
+        for sample_idx in range(k):
+            expanded.append((orig_idx, sample_idx, rec))
+    return expanded
+
+
 def _pad_batch(rows: list[list[int]], prefix_len: int, pad_id: int, device) -> torch.Tensor:
     padded = [r[:prefix_len] + [int(pad_id)] * max(0, prefix_len - len(r)) for r in rows]
     return torch.tensor(padded, dtype=torch.long, device=device)
@@ -92,6 +102,8 @@ def main():
     ap.add_argument("--refiner-mode", choices=("parallel", "causal"), default="parallel")
     ap.add_argument("--temperature", type=float, default=None)
     ap.add_argument("--soft-entropy-threshold", type=float, default=None)
+    ap.add_argument("--num-samples", type=int, default=1, help="Number of samples per prompt for pass@k (forces hard sampling when >1)")
+    ap.add_argument("--hard-sampling", action="store_true", help="Force soft_decisions=False for diverse stochastic rollouts")
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
 
@@ -109,6 +121,11 @@ def main():
         cfg.generation.temperature = float(args.temperature)
     if args.soft_entropy_threshold is not None:
         cfg.generation.soft_entropy_threshold = float(args.soft_entropy_threshold)
+    num_samples = max(1, int(args.num_samples))
+    if args.hard_sampling or (num_samples > 1 and bool(cfg.generation.get("soft_decisions", False))):
+        if num_samples > 1 and not args.hard_sampling:
+            print(f"num_samples={num_samples} -> forcing soft_decisions=False for diverse pass@k rollouts")
+        cfg.generation.soft_decisions = False
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -138,12 +155,14 @@ def main():
     if args.max_samples > 0:
         records = records[: args.max_samples]
 
+    expanded = expand_records_for_k(records, num_samples)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     bs = max(1, int(args.batch_size))
     n_written = 0
     with out_path.open("w", encoding="utf-8") as fout:
-        for start in range(0, len(records), bs):
-            batch_recs = records[start : start + bs]
+        for start in range(0, len(expanded), bs):
+            chunk = expanded[start : start + bs]
+            batch_recs = [r for _, _, r in chunk]
             base_prompts = [f"{user_tok}{r['prompt']}{asst_tok}" if (user_tok and asst_tok) else str(r["prompt"]) for r in batch_recs]
             base_ids_list = [pre_tok.encode(p)[:prefix_len] for p in base_prompts]
 
@@ -168,11 +187,12 @@ def main():
             p2_ms = (time.perf_counter() - t1) * 1000.0
             ans_bodies = [extract_answer_body(gen.decode(row)) for row in toks_p2]
 
-            for i, (rec, tb, ab, raw2) in enumerate(zip(batch_recs, think_bodies, ans_bodies, toks_p2)):
+            for (orig_idx, sample_idx, rec), tb, ab, raw2 in zip(chunk, think_bodies, ans_bodies, toks_p2):
                 combined = format_combined_output(tb, ab, st, args.mode)
                 fout.write(json.dumps({
-                    "dataset_index": start + i,
-                    "id": rec.get("id", f"idx_{start+i}"),
+                    "dataset_index": orig_idx,
+                    "sample_idx": sample_idx,
+                    "id": rec.get("id", f"idx_{orig_idx}"),
                     "mode": args.mode,
                     "prompt": rec["prompt"],
                     "think": tb,
@@ -183,7 +203,7 @@ def main():
                     "pass2_ms": round(p2_ms, 1),
                 }, ensure_ascii=False) + "\n")
                 n_written += 1
-    print(f"wrote {n_written} {args.mode} samples to {out_path}")
+    print(f"wrote {n_written} {args.mode} samples ({len(records)} prompts x {num_samples}) to {out_path}")
 
 
 if __name__ == "__main__":
