@@ -105,8 +105,13 @@ def eval_general_ce(
     n_batches: int = 4,
     amp: bool = False,
     amp_dtype: str = "bf16",
+    corrupt_levels: set[int] | None = None,
+    knn_tables: list[torch.Tensor] | None = None,
+    corrupt_rate: float = 0.0,
+    knn_prob: float = 0.8,
+    corrupt_seed: int = 12345,
 ) -> float | None:
-    """Measure deterministic reconstruction CE on fixed general val.bin windows (drift guard)."""
+    """Measure deterministic reconstruction CE on fixed general val.bin windows (clean or L9-L11 corrupted)."""
     if val_bin is None or len(val_bin) < ctx_len:
         return None
     n_windows = len(val_bin) // ctx_len
@@ -120,18 +125,39 @@ def eval_general_ce(
     # Spread indices evenly across val.bin so every gate step compares the exact same windows.
     step_stride = max(1, n_windows // total_windows)
     indices = [min(i * step_stride, n_windows - 1) for i in range(total_windows)]
-    for start in range(0, len(indices), max(1, int(batch_size))):
-        chunk = indices[start : start + max(1, int(batch_size))]
-        rows = [val_bin[idx * ctx_len : (idx + 1) * ctx_len] for idx in chunk]
-        if isinstance(rows[0], torch.Tensor):
-            x = torch.stack(rows, dim=0).to(device=device, dtype=torch.long)
-        else:
-            import numpy as np
-            x = torch.from_numpy(np.stack(rows, axis=0).astype("int64")).to(device=device, dtype=torch.long)
-        with get_autocast(device, amp, amp_dtype):
-            logits, _, _, _, _ = model(x)
-            ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1))
-        losses.append(float(ce.item()) * len(chunk))
+    do_corrupt = bool(corrupt_levels and corrupt_rate > 0.0)
+    if do_corrupt:
+        rng_state = torch.random.get_rng_state()
+        cuda_rng_state = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
+        torch.manual_seed(int(corrupt_seed))
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(int(corrupt_seed))
+    try:
+        for start in range(0, len(indices), max(1, int(batch_size))):
+            chunk = indices[start : start + max(1, int(batch_size))]
+            rows = [val_bin[idx * ctx_len : (idx + 1) * ctx_len] for idx in chunk]
+            if isinstance(rows[0], torch.Tensor):
+                x = torch.stack(rows, dim=0).to(device=device, dtype=torch.long)
+            else:
+                import numpy as np
+                x = torch.from_numpy(np.stack(rows, axis=0).astype("int64")).to(device=device, dtype=torch.long)
+            with get_autocast(device, amp, amp_dtype):
+                if do_corrupt:
+                    idx_c = model.encode(x)
+                    idx_c = corrupt_fine_codes(
+                        idx_c, model.vq, corrupt_levels, knn_tables,
+                        max_rate=corrupt_rate, knn_prob=knn_prob,
+                    )
+                    logits = model.decoder(model.vq.idx_to_z_q(idx_c))
+                else:
+                    logits, _, _, _, _ = model(x)
+                ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), x.reshape(-1))
+            losses.append(float(ce.item()) * len(chunk))
+    finally:
+        if do_corrupt:
+            torch.random.set_rng_state(rng_state)
+            if cuda_rng_state is not None:
+                torch.cuda.set_rng_state_all(cuda_rng_state)
     if was_training:
         model.train()
         if not vq_was_training:
@@ -144,8 +170,10 @@ def is_better_polish_candidate(
     best: dict,
     before_val_ce: float | None,
     max_val_ce_drift: float,
+    *,
+    prefer_corrupt_ce: bool = False,
 ) -> bool:
-    """Accept a candidate if it improves (tags, probe_acc, -val_ce) without drifting general val_ce."""
+    """Accept a candidate if it improves target metric without drifting general val_ce beyond limit."""
     cand_tags = int(cand["special_tags_exact"])
     best_tags = int(best["special_tags_exact"])
     cand_acc = float(cand["probe_token_accuracy"])
@@ -165,6 +193,12 @@ def is_better_polish_candidate(
         return False
     if best_drifted and not cand_drifted:
         return True
+
+    if prefer_corrupt_ce:
+        c_corr = cand.get("corrupt_val_ce")
+        b_corr = best.get("corrupt_val_ce")
+        if c_corr is not None and b_corr is not None:
+            return float(c_corr) < float(b_corr)
 
     if cand_acc != best_acc:
         return cand_acc > best_acc
@@ -391,9 +425,23 @@ def main():
         batch_size=val_eval_bs, n_batches=val_eval_batches,
         amp=bool(cfg.train.amp), amp_dtype=str(cfg.train.amp_dtype),
     )
+    before_corrupt_ce = (
+        eval_general_ce(
+            model, val_bin, ctx_len, device,
+            batch_size=val_eval_bs, n_batches=val_eval_batches,
+            amp=bool(cfg.train.amp), amp_dtype=str(cfg.train.amp_dtype),
+            corrupt_levels=denoise_levels, knn_tables=denoise_knn_tables,
+            corrupt_rate=denoise_max_rate, knn_prob=denoise_knn_prob,
+        )
+        if denoise_decoder
+        else None
+    )
     before["val_ce"] = before_val_ce
+    if before_corrupt_ce is not None:
+        before["corrupt_val_ce"] = before_corrupt_ce
     val_ce_msg = f" val_ce={before_val_ce:.4f}" if before_val_ce is not None else ""
-    print(f"BEFORE polish: special_tags={before['special_tags_exact']}/{before['special_tags_total']} probe_acc={before['probe_token_accuracy']:.4f}{val_ce_msg}")
+    corr_ce_msg = f" corrupt_val_ce={before_corrupt_ce:.4f}" if before_corrupt_ce is not None else ""
+    print(f"BEFORE polish: special_tags={before['special_tags_exact']}/{before['special_tags_total']} probe_acc={before['probe_token_accuracy']:.4f}{val_ce_msg}{corr_ce_msg}")
     best_entry = {"step": 0, **before}
     out_path = resolve_path(root, args.out_ckpt or cfg.train.out_ckpt)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -500,10 +548,26 @@ def main():
                 batch_size=val_eval_bs, n_batches=val_eval_batches,
                 amp=bool(cfg.train.amp), amp_dtype=str(cfg.train.amp_dtype),
             )
+            corrupt_ce = (
+                eval_general_ce(
+                    model, val_bin, ctx_len, device,
+                    batch_size=val_eval_bs, n_batches=val_eval_batches,
+                    amp=bool(cfg.train.amp), amp_dtype=str(cfg.train.amp_dtype),
+                    corrupt_levels=denoise_levels, knn_tables=denoise_knn_tables,
+                    corrupt_rate=denoise_max_rate, knn_prob=denoise_knn_prob,
+                )
+                if denoise_decoder
+                else None
+            )
             rep["val_ce"] = val_ce
+            if corrupt_ce is not None:
+                rep["corrupt_val_ce"] = corrupt_ce
             entry = {"step": step + 1, **rep}
             mark = ""
-            if is_better_polish_candidate(entry, best_entry, before_val_ce, max_val_ce_drift):
+            if is_better_polish_candidate(
+                entry, best_entry, before_val_ce, max_val_ce_drift,
+                prefer_corrupt_ce=denoise_decoder,
+            ):
                 best_entry = entry
                 save_checkpoint(
                     out_path, model, optimizer=None, step=step,
@@ -513,9 +577,10 @@ def main():
             elif before_val_ce is not None and val_ce is not None and val_ce > before_val_ce + max_val_ce_drift:
                 mark = " [drift guard]"
             vc_msg = f" val_ce={val_ce:.4f}" if val_ce is not None else ""
+            cc_msg = f" corrupt_val_ce={corrupt_ce:.4f}" if corrupt_ce is not None else ""
             print(
                 f"  gate step {step+1}: special_tags={rep['special_tags_exact']}/{rep['special_tags_total']} "
-                f"probe_acc={rep['probe_token_accuracy']:.4f}{vc_msg}{mark}"
+                f"probe_acc={rep['probe_token_accuracy']:.4f}{vc_msg}{cc_msg}{mark}"
             )
             history.append(entry)
 
