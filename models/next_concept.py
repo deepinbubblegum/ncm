@@ -210,8 +210,11 @@ class NextConceptTransformer(Transformer):
         )
         if self.use_unmask and self.unmask_levels:
             vq_dim = self.vqvae_local[0].embed_dim
+            m_init_std = float(getattr(config, 'unmask_mask_emb_init_std', 0.0) or 0.0)
             self.unmask_mask_embs = nn.ParameterDict({
-                str(lv): nn.Parameter(torch.zeros(1, 1, n_embd))
+                str(lv): nn.Parameter(
+                    torch.randn(1, 1, n_embd) * m_init_std if m_init_std > 0.0 else torch.zeros(1, 1, n_embd)
+                )
                 for lv in sorted(self.unmask_levels)
             })
             self.unmask_code_projs = nn.ModuleDict({

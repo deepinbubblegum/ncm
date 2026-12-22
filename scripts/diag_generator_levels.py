@@ -398,6 +398,7 @@ def run_sft_level_ab(
     refiner_ckpt: str | None = None,
     refiner_conf_threshold: float = 0.0,
     unmask_steps: int = 0,
+    batch_size: int = 16,
 ) -> dict:
     cfg, vqvae, model = _load_vqvae_and_gen(model_cfg, tok_ckpt, gen_ckpt, device)
     vq = vqvae.vq
@@ -413,22 +414,37 @@ def run_sft_level_ab(
 
     bench_path = Path(bench_jsonl)
     probs = [json.loads(ln) for ln in bench_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    pfx_rows, tgt_rows, pfx_truncated = [], [], []
+    pfx_rows, tgt_rows, pfx_truncated, tgt_truncated = [], [], [], []
     for p in probs:
         raw_p_ids = pre_tok.encode(f"{u_tok}{p['prompt']}{a_tok}")
         pfx_truncated.append(len(raw_p_ids) > prefix_len)
         p_ids = raw_p_ids[:prefix_len]
         p_ids = p_ids + [pad_id] * (prefix_len - len(p_ids))
-        # Match SFT target formatting: <|answer|>\n<code>\n<|/answer|> + EOS + pad.
-        ref_code = p.get("reference") or p.get("canonical_solution") or ""
-        t_ids = pre_tok.encode(f"{ans_s}\n{ref_code}\n{ans_e}")[: ctx_len - 1] + [eos_id]
+        # Match SFT target formatting: <|answer|>\n<full_function>\n<|/answer|> + EOS + pad.
+        # For HumanEval-style benchmarks, canonical_solution is only the body, so prepend prompt.
+        if p.get("reference"):
+            ref_code = str(p["reference"])
+        else:
+            cs = str(p.get("canonical_solution") or "")
+            pr = str(p.get("prompt") or "")
+            if pr and cs and not cs.lstrip().startswith(("def ", "class ", "import ", "from ")):
+                ref_code = pr + ("" if pr.endswith("\n") else "\n") + cs
+            else:
+                ref_code = cs
+        raw_t_ids = pre_tok.encode(f"{ans_s}\n{ref_code}\n{ans_e}")
+        tgt_truncated.append(len(raw_t_ids) > ctx_len - 1)
+        t_ids = raw_t_ids[: ctx_len - 1] + [eos_id]
         t_ids = t_ids + [pad_id] * (ctx_len - len(t_ids))
         pfx_rows.append(p_ids)
         tgt_rows.append(t_ids)
     n_trunc = sum(pfx_truncated)
+    n_tgt_trunc = sum(tgt_truncated)
     print(f"prompt truncation check: {n_trunc}/{len(probs)} prompts exceeded prefix_len={prefix_len}")
-    pfx = torch.tensor(pfx_rows, dtype=torch.long, device=device)
-    tgt = torch.tensor(tgt_rows, dtype=torch.long, device=device)
+    print(f"target truncation check: {n_tgt_trunc}/{len(probs)} targets exceeded ctx_len-1={ctx_len - 1}")
+    pfx_all = torch.tensor(pfx_rows, dtype=torch.long)
+    tgt_all = torch.tensor(tgt_rows, dtype=torch.long)
+    n_probs = len(probs)
+    bs = max(1, int(batch_size))
 
     n_lvl = len(vq.levels)
     offsets = []
@@ -442,28 +458,99 @@ def run_sft_level_ab(
     if refiner_ckpt:
         refiner, ident_mask = _load_refiner_ckpt(refiner_ckpt, pre_tok, int(vq_node.in_vocab_size), device)
 
+    def _chunk_encode(t_cpu):
+        chunks = []
+        for s in range(0, n_probs, bs):
+            chunks.append(vqvae.encode(t_cpu[s : s + bs].to(device)).cpu())
+        return torch.cat(chunks, dim=0)
+
+    def _chunk_decode_tok_ids_texts(idx_cpu):
+        all_ids, all_txts = [], []
+        for s in range(0, n_probs, bs):
+            ids_c, txts_c = _decode_idx_to_tok_ids_and_texts(vqvae, idx_cpu[s : s + bs].to(device), pre_tok, eos_id, ctx_len)
+            all_ids.extend(ids_c)
+            all_txts.extend(txts_c)
+        return all_ids, all_txts
+
+    def _chunk_decode_refiner(idx_cpu):
+        all_txts = []
+        for s in range(0, n_probs, bs):
+            p_c = pfx_all[s : s + bs].to(device)
+            pm_c = p_c == int(pad_id)
+            all_txts.extend(_decode_idx_with_refiner(
+                vqvae, idx_cpu[s : s + bs].to(device), pre_tok, eos_id, ctx_len, refiner, p_c, pm_c, ident_mask, refiner_conf_threshold
+            ))
+        return all_txts
+
+    def _chunk_generate():
+        chunks = []
+        for s in range(0, n_probs, bs):
+            chunks.append(model.generate(None, pfx_all[s : s + bs].to(device), temperature=0.0, top_k=0, top_p=1.0, use_kv_cache=True).cpu())
+        return torch.cat(chunks, dim=0)
+
+    def _chunk_mode_a(idx_clean_cpu, k: int):
+        out = idx_clean_cpu.clone()
+        for s in range(0, n_probs, bs):
+            e = min(s + bs, n_probs)
+            p_c = pfx_all[s:e].to(device)
+            ic_c = idx_clean_cpu[s:e].to(device)
+            prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv = _build_prefix_and_kv(model, vqvae, p_c, pad_id)
+            z_hat_a = torch.zeros(e - s, ctx_len, vqvae.embed_dim, device=device)
+            lvl_acum = int(model.levels[0]) if model.query_level0 else 0
+            x_in = None
+            for i in range(k):
+                c_i = ic_c[:, offsets[i][0] : offsets[i][1]]
+                z_hat_a, x_in = vq.get_next_autoregressive_input(i, z_hat_a, vq.embeddings[i](c_i))
+                if i > 0:
+                    lvl_acum += int(model.levels[i])
+            pred_k = _predict_level_greedy(
+                model, k, x_in, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum,
+                unmask_steps=unmask_steps,
+            )
+            out[s:e, offsets[k][0] : offsets[k][1]] = pred_k.cpu()
+        return out
+
+    def _chunk_mode_b(idx_clean_cpu, k: int):
+        out = idx_clean_cpu.clone()
+        for s in range(0, n_probs, bs):
+            e = min(s + bs, n_probs)
+            p_c = pfx_all[s:e].to(device)
+            ic_c = idx_clean_cpu[s:e].to(device)
+            prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv = _build_prefix_and_kv(model, vqvae, p_c, pad_id)
+            z_hat_b = torch.zeros(e - s, ctx_len, vqvae.embed_dim, device=device)
+            lvl_acum_b = int(model.levels[0]) if model.query_level0 else 0
+            x_in_b = None
+            for i in range(n_lvl):
+                if i < k:
+                    cur_c = ic_c[:, offsets[i][0] : offsets[i][1]]
+                else:
+                    cur_c = _predict_level_greedy(
+                        model, i, x_in_b, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum_b,
+                        unmask_steps=unmask_steps,
+                    )
+                    out[s:e, offsets[i][0] : offsets[i][1]] = cur_c.cpu()
+                z_hat_b, x_in_b = vq.get_next_autoregressive_input(i, z_hat_b, vq.embeddings[i](cur_c))
+                if i > 0:
+                    lvl_acum_b += int(model.levels[i])
+        return out
+
     with torch.no_grad():
-        idx_clean = vqvae.encode(tgt)
-        prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv = _build_prefix_and_kv(
-            model, vqvae, pfx, pad_id
-        )
+        idx_clean = _chunk_encode(tgt_all)
 
         # Sanity check 1: all-clean codes MUST match polished tokenizer recon_pass@1.
-        clean_ids_list, clean_texts = _decode_idx_to_tok_ids_and_texts(vqvae, idx_clean, pre_tok, eos_id, ctx_len)
+        clean_ids_list, clean_texts = _chunk_decode_tok_ids_texts(idx_clean)
         clean_score, clean_failures = _score_texts(bench_path, clean_texts, timeout_s=timeout_s)
         clean_fail_ids = set(clean_failures.keys())
-        print(f"\n=== Part 2: SFT Causal Level A/B (n={len(probs)}, levels={n_lvl}) ===")
+        print(f"\n=== Part 2: SFT Causal Level A/B (n={len(probs)}, levels={n_lvl}, batch_size={bs}) ===")
         print(f"SANITY all_clean: syntax_ok={clean_score['syntax_ok']}/{clean_score['total']} passed={clean_score['passed']}/{clean_score['total']} (pass@1={clean_score['pass_at_1']:.4f})")
         clean_ref_score = None
         if refiner is not None:
-            clean_ref_texts = _decode_idx_with_refiner(
-                vqvae, idx_clean, pre_tok, eos_id, ctx_len, refiner, pfx, pm, ident_mask, refiner_conf_threshold
-            )
+            clean_ref_texts = _chunk_decode_refiner(idx_clean)
             clean_ref_score, _ = _score_texts(bench_path, clean_ref_texts, timeout_s=timeout_s)
             print(f"SANITY all_clean+refiner: syntax_ok={clean_ref_score['syntax_ok']}/{clean_ref_score['total']} passed={clean_ref_score['passed']}/{clean_ref_score['total']} (pass@1={clean_ref_score['pass_at_1']:.4f})")
 
         # Sanity check 2: Mode B k=0 MUST match model.generate(..., temperature=0.0) bit-for-bit on ALL code indices!
-        gen_greedy = model.generate(None, pfx, temperature=0.0, top_k=0, top_p=1.0, use_kv_cache=True)
+        gen_greedy = _chunk_generate()
         exact_match_b0 = None
         mode_a = {}
         mode_b = {}
@@ -473,41 +560,12 @@ def run_sft_level_ab(
         print(f"{'k':>3} | {'A syntax':>8} {'A pass':>7} | {'B syntax':>8} {'B pass':>7}")
         print("-" * 46)
         for k in range(n_lvl):
-            # Mode A: ONLY level k predicted greedily (given clean < k); all other levels clean.
-            z_hat_a = torch.zeros(pfx.size(0), ctx_len, vqvae.embed_dim, device=device)
-            lvl_acum = int(model.levels[0]) if model.query_level0 else 0
-            x_in = None
-            for i in range(k):
-                c_i = idx_clean[:, offsets[i][0] : offsets[i][1]]
-                z_hat_a, x_in = vq.get_next_autoregressive_input(i, z_hat_a, vq.embeddings[i](c_i))
-                if i > 0:
-                    lvl_acum += int(model.levels[i])
-            pred_k = _predict_level_greedy(
-                model, k, x_in, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum,
-                unmask_steps=unmask_steps,
-            )
-            idx_a = idx_clean.clone()
-            idx_a[:, offsets[k][0] : offsets[k][1]] = pred_k
-            res_a, _ = _score_texts(bench_path, _decode_idx_to_texts(vqvae, idx_a, pre_tok, eos_id, ctx_len), timeout_s=timeout_s)
+            idx_a = _chunk_mode_a(idx_clean, k)
+            _, texts_a = _chunk_decode_tok_ids_texts(idx_a)
+            res_a, _ = _score_texts(bench_path, texts_a, timeout_s=timeout_s)
             mode_a[str(k)] = res_a
 
-            # Mode B: clean < k, then greedy rollout for levels >= k (k=0 is full free greedy gen).
-            idx_b = idx_clean.clone()
-            z_hat_b = torch.zeros(pfx.size(0), ctx_len, vqvae.embed_dim, device=device)
-            lvl_acum_b = int(model.levels[0]) if model.query_level0 else 0
-            x_in_b = None
-            for i in range(n_lvl):
-                if i < k:
-                    cur_c = idx_clean[:, offsets[i][0] : offsets[i][1]]
-                else:
-                    cur_c = _predict_level_greedy(
-                        model, i, x_in_b, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum_b,
-                        unmask_steps=unmask_steps,
-                    )
-                    idx_b[:, offsets[i][0] : offsets[i][1]] = cur_c
-                z_hat_b, x_in_b = vq.get_next_autoregressive_input(i, z_hat_b, vq.embeddings[i](cur_c))
-                if i > 0:
-                    lvl_acum_b += int(model.levels[i])
+            idx_b = _chunk_mode_b(idx_clean, k)
             if k == 0:
                 exact_match_b0 = float((idx_b == gen_greedy).float().mean().item())
                 print(f"SANITY B(k=0) vs model.generate(temp=0) exact code match: {exact_match_b0:.4f}")
@@ -518,7 +576,7 @@ def run_sft_level_ab(
                         for li, (s, e) in enumerate(offsets)
                     ]
                     print("  per-level match: " + " ".join(per_lvl))
-            pred_ids_b, pred_texts_b = _decode_idx_to_tok_ids_and_texts(vqvae, idx_b, pre_tok, eos_id, ctx_len)
+            pred_ids_b, pred_texts_b = _chunk_decode_tok_ids_texts(idx_b)
             res_b, fail_b = _score_texts(bench_path, pred_texts_b, timeout_s=timeout_s)
             mode_b[str(k)] = res_b
             if k in capture_ks:
@@ -544,9 +602,7 @@ def run_sft_level_ab(
                         "truncated_total": n_trunc,
                     }
                 if refiner is not None:
-                    ref_texts_b = _decode_idx_with_refiner(
-                        vqvae, idx_b, pre_tok, eos_id, ctx_len, refiner, pfx, pm, ident_mask, refiner_conf_threshold
-                    )
+                    ref_texts_b = _chunk_decode_refiner(idx_b)
                     r_score, _ = _score_texts(bench_path, ref_texts_b, timeout_s=timeout_s)
                     rg_score, _ = _score_texts(bench_path, _apply_guards_batch(probs, ref_texts_b), timeout_s=timeout_s)
                     mat["refiner"] = r_score
@@ -604,6 +660,7 @@ def main():
     ap.add_argument("--refiner-ckpt", default=None, help="Optional Prompt-Copy CausalTokenRefiner checkpoint")
     ap.add_argument("--refiner-conf-threshold", type=float, default=0.0, help="Optional confidence gate for refiner")
     ap.add_argument("--unmask-steps", type=int, default=0, help="MaskGIT unmask steps for unmask-enabled levels (1 = parallel control, 8 = iterative)")
+    ap.add_argument("--batch-size", type=int, default=16, help="Chunk batch size to prevent OOM on humaneval_th (n=164)")
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--benchmark-jsonl", default="eval_data/thai_code_pass1.jsonl")
     ap.add_argument("--out-json", required=True)
@@ -628,7 +685,7 @@ def main():
             args.sft_config, args.sft_tok_ckpt, args.sft_gen_ckpt, args.data_dir, args.benchmark_jsonl,
             device=device, timeout_s=args.timeout,
             refiner_ckpt=args.refiner_ckpt, refiner_conf_threshold=args.refiner_conf_threshold,
-            unmask_steps=args.unmask_steps,
+            unmask_steps=args.unmask_steps, batch_size=args.batch_size,
         )
 
     out_p = Path(args.out_json)
