@@ -491,7 +491,18 @@ def set_lr(optimizer, lr):
         group["lr"] = lr
 
 
+def is_xla(device) -> bool:
+    return getattr(device, "type", str(device)) == "xla"
+
+
 def get_device(requested: str | None = None):
+    """`requested` may be 'tpu'/'xla' (opt-in, needs torch_xla: Colab TPU v5e-1 / v6e-1), or any torch device string."""
+    if requested and str(requested).lower() in ("tpu", "xla"):
+        try:
+            import torch_xla.core.xla_model as xm
+        except ImportError as e:
+            raise RuntimeError("--device tpu needs torch_xla (Colab TPU runtime: pip install torch_xla)") from e
+        return xm.xla_device()
     if requested:
         return torch.device(requested)
     if torch.cuda.is_available():
@@ -502,7 +513,21 @@ def get_device(requested: str | None = None):
 
 
 def get_autocast(device, enabled, dtype="bf16"):
+    if enabled and is_xla(device):
+        return torch.autocast(device_type="xla", dtype=torch.bfloat16, enabled=True)  # TPUs: bf16 only
     if not enabled or device.type != "cuda":
         return torch.autocast(device_type=device.type, enabled=False)
     dt = torch.bfloat16 if dtype == "bf16" else torch.float16
     return torch.autocast(device_type="cuda", dtype=dt, enabled=True)
+
+
+def xla_sync(device):
+    """Cut the lazy XLA graph and run it (no-op elsewhere). Call once per optimizer step / eval batch."""
+    if not is_xla(device):
+        return
+    try:
+        import torch_xla
+        torch_xla.sync()
+    except (ImportError, AttributeError):  # older torch_xla
+        import torch_xla.core.xla_model as xm
+        xm.mark_step()
