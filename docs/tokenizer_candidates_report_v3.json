@@ -1,0 +1,28 @@
+{
+  "ident": {
+    "tokens_per_doc": 1738.1,
+    "thai_chars_per_token": 4.956,
+    "thai_tokens_per_word": 0.948,
+    "thai_pct_cross_newmm_word": 14.53,
+    "thai_pct_start_combining": 6.54,
+    "thai_pct_partial_utf8": 0.36,
+    "newmm_boundary_recall_pct": 83.15,
+    "code_chars_per_token": 3.31,
+    "snake_tokens_per_ident": 3.049,
+    "plain_tokens_per_ident": 1.274,
+    "n_snake": 20113
+  },
+  "both": {
+    "tokens_per_doc": 1744.2,
+    "thai_chars_per_token": 4.673,
+    "thai_tokens_per_word": 1.006,
+    "thai_pct_cross_newmm_word": 0.0,
+    "thai_pct_start_combining": 3.13,
+    "thai_pct_partial_utf8": 0.02,
+    "newmm_boundary_recall_pct": 100.0,
+    "code_chars_per_token": 3.325,
+    "snake_tokens_per_ident": 3.01,
+    "plain_tokens_per_ident": 1.265,
+    "n_snake": 20113
+  }
+}

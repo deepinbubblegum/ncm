@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 import regex as re
 
-from tokenization.bpe_tokenizer import THAI_CODE_V2_PRETOKENIZE_PATTERN
+from tokenization.bpe_tokenizer import THAI_CODE_V2_PRETOKENIZE_PATTERN, THAI_CODE_V3_PRETOKENIZE_PATTERN
 
 SEP = "\uE000"  # private-use marker between newmm words (never appears in the corpus; asserted)
 THAI_RUN = re.compile(r"[\u0E01-\u0E4F]+")
@@ -40,18 +40,12 @@ THAI_COMBINING = set(chr(c) for c in [0x0E31, *range(0x0E34, 0x0E3B), *range(0x0
 IDENT = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*")
 SPECIALS = ["<|endoftext|>", "<|pad|>", "<|think|>", "<|/think|>", "<|answer|>", "<|/answer|>", "<|user|>", "<|assistant|>"]
 
-# v2 with one change: a Latin identifier (letters, digits, underscore; never Thai) is one pre-token.
-NOT_THAI = r"(?![\u0E00-\u0E7F])"
-IDENT_V2_PATTERN = THAI_CODE_V2_PRETOKENIZE_PATTERN.replace(
-    r"| ?(?:(?![\u0E00-\u0E7F])[\p{L}\p{M}])+",
-    rf"| ?(?:{NOT_THAI}[\p{{L}}\p{{M}}_])(?:{NOT_THAI}[\p{{L}}\p{{M}}\p{{N}}_])*",
-)
-assert IDENT_V2_PATTERN != THAI_CODE_V2_PRETOKENIZE_PATTERN
+IDENT_V2_PATTERN = THAI_CODE_V3_PRETOKENIZE_PATTERN  # identifiers whole, `_` not punctuation
 
 
 def read_docs(data_dir: Path, which: str, n_docs: int, cache: Path) -> list[str]:
     if cache.exists():
-        return [json.loads(l)["t"] for l in cache.read_text(encoding="utf-8").splitlines()]
+        return [json.loads(l)["t"] for l in cache.read_text(encoding="utf-8").split("\n")]
     from scripts.eval_thai_code import _load_bpe_from_dir
     tok = _load_bpe_from_dir(data_dir, 32768)
     arr = np.memmap(data_dir / f"{which}.bin", dtype=np.uint16, mode="r")

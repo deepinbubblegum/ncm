@@ -28,7 +28,7 @@ def main():
     from pythainlp.tokenize import word_tokenize
 
     runs = []
-    for line in Path(args.docs).read_text(encoding="utf-8").splitlines():
+    for line in Path(args.docs).read_text(encoding="utf-8").split("\n"):
         runs += THAI_RUN.findall(json.loads(line)["t"])
         if len(runs) >= args.max_runs:
             break
