@@ -310,7 +310,7 @@ def _score_texts(bench_path: Path, texts: list[str], timeout_s: float = 3.0) -> 
             tf.write(json.dumps({"dataset_index": i, "output": txt}, ensure_ascii=False) + "\n")
         tmp_path = Path(tf.name)
     try:
-        res = evaluate_pass1(eval_bench_path, tmp_path, timeout_s=timeout_s)
+        res = evaluate_pass1(eval_bench_path, tmp_path, timeout_s=timeout_s, max_failures=None)  # regression/split logic needs ALL failures
     finally:
         tmp_path.unlink(missing_ok=True)
         if is_tmp_bench:
@@ -416,6 +416,23 @@ def _apply_guards_batch(probs: list[dict], texts: list[str]) -> list[str]:
     return out
 
 
+def _strip_entry_docstring(code: str, entry_point: str | None) -> str:
+    """Drop the docstring of the entry function by line range (keeps the original formatting)."""
+    import ast
+    tree = ast.parse(code)
+    funcs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    fn = next((f for f in funcs if f.name == entry_point), funcs[-1] if funcs else None)
+    if fn is None or not fn.body or not isinstance(fn.body[0], ast.Expr):
+        return code
+    doc = fn.body[0]
+    if not (isinstance(doc.value, ast.Constant) and isinstance(doc.value.value, str)):
+        return code
+    lines = code.splitlines(keepends=True)
+    out = "".join(lines[: doc.lineno - 1] + lines[doc.end_lineno :])
+    ast.parse(out)  # body may become empty only if the docstring was the whole body
+    return out
+
+
 def run_sft_level_ab(
     model_cfg: str,
     tok_ckpt: str,
@@ -429,6 +446,9 @@ def run_sft_level_ab(
     refiner_conf_threshold: float = 0.0,
     unmask_steps: int = 0,
     batch_size: int = 16,
+    ks: list[int] | None = None,
+    save_ids: bool = False,
+    strip_docstring: bool = False,
 ) -> dict:
     cfg, vqvae, model = _load_vqvae_and_gen(model_cfg, tok_ckpt, gen_ckpt, device)
     vq = vqvae.vq
@@ -457,10 +477,12 @@ def run_sft_level_ab(
         else:
             cs = str(p.get("canonical_solution") or "")
             pr = str(p.get("prompt") or "")
-            if pr and cs and not cs.lstrip().startswith(("def ", "class ", "import ", "from ")):
+            if pr and cs and cs[:1].isspace():  # body-only (indented); a nested `def` at the start must not count as a full function
                 ref_code = pr + ("" if pr.endswith("\n") else "\n") + cs
             else:
                 ref_code = cs
+        if strip_docstring:
+            ref_code = _strip_entry_docstring(ref_code, p.get("entry_point"))
         raw_t_ids = pre_tok.encode(f"{ans_s}\n{ref_code}\n{ans_e}")
         tgt_truncated.append(len(raw_t_ids) > ctx_len - 1)
         t_ids = raw_t_ids[: ctx_len - 1] + [eos_id]
@@ -586,10 +608,11 @@ def run_sft_level_ab(
         mode_b = {}
         mode_b_token_diffs = {}
         mode_b_eval_matrix = {}
+        mode_b_ids = {}
         capture_ks = {n_lvl - 2, n_lvl - 1}
         print(f"{'k':>3} | {'A syntax':>8} {'A pass':>7} | {'B syntax':>8} {'B pass':>7}")
         print("-" * 46)
-        for k in range(n_lvl):
+        for k in (ks if ks is not None else range(n_lvl)):
             idx_a = _chunk_mode_a(idx_clean, k)
             _, texts_a = _chunk_decode_tok_ids_texts(idx_a)
             res_a, _ = _score_texts(bench_path, texts_a, timeout_s=timeout_s)
@@ -614,6 +637,8 @@ def run_sft_level_ab(
                     probs, clean_ids_list, pred_ids_b, clean_texts, pred_texts_b, pre_tok, clean_fail_ids, fail_b
                 )
                 mode_b_token_diffs[str(k)] = diff_report
+                if save_ids:
+                    mode_b_ids[str(k)] = {"pred_ids": pred_ids_b, "failures": fail_b}
                 g_score, _ = _score_texts(bench_path, _apply_guards_batch(probs, pred_texts_b), timeout_s=timeout_s)
                 mat = {"raw": res_b, "guard": g_score}
                 if n_trunc > 0:
@@ -673,6 +698,9 @@ def run_sft_level_ab(
         "mode_b_rollout_from_k": mode_b,
         "mode_b_eval_matrix": mode_b_eval_matrix,
         "mode_b_token_diffs": mode_b_token_diffs,
+        **({"ids": {"clean_ids": clean_ids_list, "clean_failures": clean_failures, "mode_b": mode_b_ids,
+                    "probs": [{"id": p.get("id"), "prompt": p["prompt"], "entry_point": p.get("entry_point")} for p in probs]}}
+           if save_ids else {}),
     }
 
 
@@ -697,6 +725,9 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default=None)
     ap.add_argument("--timeout", type=float, default=3.0)
+    ap.add_argument("--ks", default=None, help="Comma-separated k values to run (default: all levels)")
+    ap.add_argument("--save-ids", action="store_true", help="Store clean/pred BPE ids of the captured B(k) for offline analysis")
+    ap.add_argument("--strip-docstring", action="store_true", help="Remove the entry function's docstring from the target")
     args = ap.parse_args()
 
     set_seed(args.seed)
@@ -716,6 +747,8 @@ def main():
             device=device, timeout_s=args.timeout,
             refiner_ckpt=args.refiner_ckpt, refiner_conf_threshold=args.refiner_conf_threshold,
             unmask_steps=args.unmask_steps, batch_size=args.batch_size,
+            ks=[int(x) for x in args.ks.split(",")] if args.ks else None,
+            save_ids=args.save_ids, strip_docstring=args.strip_docstring,
         )
 
     out_p = Path(args.out_json)

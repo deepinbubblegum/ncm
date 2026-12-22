@@ -459,7 +459,7 @@ def run_partial_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[
             pass
 
 
-def evaluate_pass1(benchmark_jsonl: Path, samples_jsonl: Path | None = None, *, use_reference: bool = False, timeout_s: float = 2.0):
+def evaluate_pass1(benchmark_jsonl: Path, samples_jsonl: Path | None = None, *, use_reference: bool = False, timeout_s: float = 2.0, max_failures: int | None = 10):
     """Evaluate Thai-prompted Python Pass@1 (and Pass@k when multiple samples per problem exist)."""
     problems = [
         json.loads(line)
@@ -543,7 +543,7 @@ def evaluate_pass1(benchmark_jsonl: Path, samples_jsonl: Path | None = None, *, 
         "syntax_ok": syntax_ok,
         "passed": passed,
         "pass_at_1": round(passed / max(total, 1), 4),
-        "failures": failures[:10],
+        "failures": failures if max_failures is None else failures[:max_failures],
     }
     if sample_counts and max(sample_counts) > 1:
         res["k_min"] = min(sample_counts)
