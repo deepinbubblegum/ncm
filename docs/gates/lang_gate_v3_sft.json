@@ -1,0 +1,27 @@
+{
+  "windows": 113,
+  "pretokenizer": "thai_code_v2",
+  "tok_ckpt": "G:/My Drive/ncm_thai_en_code/outputs_med512_v3/tokenizer_denoised/tokenizer_denoised.pt",
+  "gen_ckpt": "G:/My Drive/ncm_thai_en_code/outputs_med512_v3/generator_think_sft_r3_2s/generator_best.pt",
+  "chars_per_window": 2023.9,
+  "all_clean": {
+    "cer_pct": 0.25,
+    "thai_cer_pct": 0.26,
+    "token_acc_pct": 99.83
+  },
+  "B9": {
+    "cer_pct": 83.11,
+    "thai_cer_pct": 81.25,
+    "token_acc_pct": 12.92
+  },
+  "B10": {
+    "cer_pct": 70.35,
+    "thai_cer_pct": 70.4,
+    "token_acc_pct": 32.68
+  },
+  "B11": {
+    "cer_pct": 35.78,
+    "thai_cer_pct": 37.12,
+    "token_acc_pct": 70.33
+  }
+}
