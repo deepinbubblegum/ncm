@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -290,12 +291,52 @@ def compute_loss(
     else:
         target_in = ncm_in
 
+    unmask_inputs = None
+    unmask_loss_masks: dict[int, torch.Tensor] = {}
+    if model.use_unmask and model.unmask_levels:
+        unmask_inputs = {}
+        full_mask_prob = float(getattr(cfg.train, "unmask_full_prob", 0.2))
+        mask_sched = str(getattr(cfg.train, "unmask_ratio_schedule", "cosine") or "cosine").lower()
+        lvl_off = 0
+        for lvl_id, lvl_len in enumerate(model.levels):
+            li = int(lvl_len)
+            end = lvl_off + li
+            if lvl_id in model.unmask_levels:
+                if training:
+                    u = torch.rand((B, 1), device=target_x.device)
+                    if mask_sched == "cosine":
+                        rates = torch.cos(u * (math.pi / 2.0))
+                    else:
+                        rates = u
+                    force_full = torch.rand((B, 1), device=target_x.device) < full_mask_prob
+                    rates = torch.where(force_full, torch.ones_like(rates), rates)
+                    m_k = torch.rand((B, li), device=target_x.device) < rates
+                    # Guarantee at least 1 masked position per row so loss never divides by 0.
+                    empty = ~m_k.any(dim=1)
+                    if empty.any():
+                        rand_col = torch.randint(0, li, (int(empty.sum().item()),), device=target_x.device)
+                        m_k[empty, rand_col] = True
+                else:
+                    # Eval always uses all-masked (K=1 equivalent) so val_loss across steps stays comparable.
+                    m_k = torch.ones((B, li), dtype=torch.bool, device=target_x.device)
+                unmask_inputs[lvl_id] = (idx_tgt[:, lvl_off:end], m_k)
+                unmask_loss_masks[lvl_id] = m_k
+            lvl_off = end
+
     fwd = forward_model if forward_model is not None else model
     if model.use_ctx_encoder:
-        logits = fwd(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask)
+        logits = (
+            fwd(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask, unmask_inputs=unmask_inputs)
+            if unmask_inputs is not None
+            else fwd(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask)
+        )
     else:
         inp = torch.cat([z_prefix, target_in], dim=1)
-        logits = fwd(inp, prefix_pad_mask=prefix_pad_mask)
+        logits = (
+            fwd(inp, prefix_pad_mask=prefix_pad_mask, unmask_inputs=unmask_inputs)
+            if unmask_inputs is not None
+            else fwd(inp, prefix_pad_mask=prefix_pad_mask)
+        )
 
     if layout is None:
         vocab_sizes, level_slices = build_target_layout(model, cfg)
@@ -323,6 +364,7 @@ def compute_loss(
     # Fast path when uniform vocab, unweighted, and per-level stats aren't requested.
     if (
         not return_per_level
+        and not unmask_loss_masks
         and level_weights is None
         and content_weights is None
         and len(set(vocab_sizes)) == 1
@@ -337,15 +379,18 @@ def compute_loss(
     per_level_losses = []
     total_weighted = logits.new_zeros((), dtype=torch.float32)
     weight_sum = logits.new_zeros((), dtype=torch.float32)
-    for k, (_, start, end, vs) in enumerate(level_slices):
-        if content_weights is not None:
-            cw = content_weights[k]
+    for k, (lvl_id, start, end, vs) in enumerate(level_slices):
+        m_k = unmask_loss_masks.get(lvl_id)
+        if content_weights is not None or m_k is not None:
             tok_ce = F.cross_entropy(
                 logits[:, start:end, :vs].reshape(-1, vs),
                 targets[:, start:end].reshape(-1),
                 label_smoothing=label_smoothing,
                 reduction="none",
             ).reshape(B, end - start)
+            cw = content_weights[k] if content_weights is not None else torch.ones((B, end - start), device=logits.device, dtype=torch.float32)
+            if m_k is not None:
+                cw = cw * m_k.float()
             li = (tok_ce.float() * cw).sum() / cw.sum().clamp_min(1.0)
         else:
             li = F.cross_entropy(
