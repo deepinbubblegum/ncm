@@ -32,18 +32,42 @@ import numpy as np
 import regex as re
 import torch
 
-WINDOWS = Path("eval_data/thai_lang_gate.jsonl")
+WINDOW_SETS = {  # locked text sets (build once with --build-windows <kind>)
+    "thai": Path("eval_data/thai_lang_gate.jsonl"),        # Thai-heavy val docs (>=70% Thai letters)
+    "code": Path("eval_data/code_lang_gate.jsonl"),        # val docs that are Python code (no Thai in val code)
+    "code_th": Path("eval_data/code_th_lang_gate.jsonl"),  # humaneval_th prompt+solution (Thai docstrings), packed
+}
+CODE_DOC = re.compile(r"^\s*(def |class |import |from \S+ import )", re.M)
+SEED = 0
 THAI = re.compile(r"[\u0E00-\u0E7F]")
 WINDOW_CHARS = 3200  # long enough that both BPEs exceed 512 tokens (Thai ~4.7-5 chars/token)
 
 
-def build_windows(docs_jsonl: str, n: int, seed: int = 0) -> None:
-    docs = [json.loads(l)["t"] for l in Path(docs_jsonl).read_text(encoding="utf-8").split("\n") if l]
+def _thai_share(d: str) -> float:
+    letters = [c for c in d if c.isalpha()]
+    return sum(bool(THAI.match(c)) for c in letters) / max(len(letters), 1)
+
+
+def build_windows(kind: str, source: str, n: int, seed: int = SEED) -> None:
+    path = WINDOW_SETS[kind]
+    if path.exists():
+        raise SystemExit(f"{path} exists: the set is locked (delete it on purpose to rebuild)")
     rng = random.Random(seed)
     out = []
+    if kind == "code_th":  # one stream of items separated by <eos>, as pretraining packs documents
+        items = [json.loads(l) for l in Path(source).read_text(encoding="utf-8").split("\n") if l.strip()]
+        stream = "<|endoftext|>".join(it["prompt"] + it["canonical_solution"] for it in items)
+        for s in range(0, len(stream) - WINDOW_CHARS + 1, WINDOW_CHARS):
+            out.append({"id": f"c{len(out)}", "text": stream[s:s + WINDOW_CHARS]})
+        path.write_text("\n".join(json.dumps(o, ensure_ascii=False) for o in out) + "\n", encoding="utf-8")
+        return print(f"wrote {len(out)} windows to {path} (from {len(items)} items, seed n/a)")
+    docs = [json.loads(l)["t"] for l in Path(source).read_text(encoding="utf-8").split("\n") if l]
     for d in docs:
-        letters = [c for c in d if c.isalpha()]
-        if len(d) < WINDOW_CHARS or not letters or sum(bool(THAI.match(c)) for c in letters) / len(letters) < 0.7:
+        if len(d) < WINDOW_CHARS:
+            continue
+        if kind == "thai" and _thai_share(d) < 0.7:
+            continue
+        if kind == "code" and not (CODE_DOC.search(d) and _thai_share(d) < 0.05):
             continue
         s = rng.randrange(0, len(d) - WINDOW_CHARS + 1)
         sp = d.find(" ", s, s + 200)  # start at a word gap, not mid-word
@@ -53,8 +77,8 @@ def build_windows(docs_jsonl: str, n: int, seed: int = 0) -> None:
             out.append({"id": f"w{len(out)}", "text": w})
     rng.shuffle(out)
     out = out[:n]
-    WINDOWS.write_text("\n".join(json.dumps(o, ensure_ascii=False) for o in out) + "\n", encoding="utf-8")
-    print(f"wrote {len(out)} windows to {WINDOWS} (from {len(docs)} docs)")
+    path.write_text("\n".join(json.dumps(o, ensure_ascii=False) for o in out) + "\n", encoding="utf-8")
+    print(f"wrote {len(out)} windows to {path} (from {len(docs)} docs, seed {seed})")
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -80,7 +104,9 @@ def _thai_only(s: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build-windows", default=None, help="docs jsonl ({'t': text}) to build the locked window file")
+    ap.add_argument("--build-windows", default=None, choices=list(WINDOW_SETS), help="build one locked window set")
+    ap.add_argument("--source", default=None, help="docs jsonl ({'t': text}); humaneval_th.jsonl for code_th")
+    ap.add_argument("--set", default="thai", choices=list(WINDOW_SETS), help="window set to score")
     ap.add_argument("--n-windows", type=int, default=128)
     ap.add_argument("--config")
     ap.add_argument("--tok-ckpt")
@@ -93,9 +119,7 @@ def main():
     args = ap.parse_args()
 
     if args.build_windows:
-        if WINDOWS.exists():
-            raise SystemExit(f"{WINDOWS} exists: the set is locked (delete it on purpose to rebuild)")
-        return build_windows(args.build_windows, args.n_windows)
+        return build_windows(args.build_windows, args.source, args.n_windows)
 
     from scripts.diag_generator_levels import _decode_idx_to_tok_ids_and_texts, _load_vqvae_and_gen
     from scripts.cache_generator_codes import rollout_b
@@ -123,7 +147,7 @@ def main():
         offsets.append((cur, cur + int(ll)))
         cur += int(ll)
 
-    wins = [json.loads(l) for l in WINDOWS.read_text(encoding="utf-8").split("\n") if l]
+    wins = [json.loads(l) for l in WINDOW_SETS[args.set].read_text(encoding="utf-8").split("\n") if l]
     ids = []
     for w in wins:
         t = bpe.encode(w["text"])
@@ -158,11 +182,13 @@ def main():
                     a["chars_th"] += len(_thai_only(ref))
             print(f"{min(s + args.batch_size, len(ids))}/{len(ids)} windows ({time.perf_counter() - t0:.0f}s)", flush=True)
 
-    report = {"windows": len(ids), "pretokenizer": meta.get("pretokenizer"), "tok_ckpt": args.tok_ckpt,
+    report = {"set": args.set, "windows_file": str(WINDOW_SETS[args.set]), "window_seed": SEED, "windows": len(ids), "pretokenizer": meta.get("pretokenizer"), "tok_ckpt": args.tok_ckpt,
               "gen_ckpt": args.gen_ckpt, "chars_per_window": round(sum(map(len, refs)) / len(refs), 1)}
     for n, a in acc.items():
         report[n] = {"cer_pct": round(100 * a["ed"] / a["chars"], 2),
-                     "thai_cer_pct": round(100 * a["ed_th"] / max(a["chars_th"], 1), 2),
+                     # no Thai in the reference (pure code): report the Thai chars the model invented instead
+                     "thai_cer_pct": round(100 * a["ed_th"] / a["chars_th"], 2) if a["chars_th"] else None,
+                     "thai_chars_invented": a["ed_th"] if not a["chars_th"] else None,
                      "token_acc_pct": round(100 * a["tok_ok"] / a["tok_n"], 2)}
         print(n, report[n])
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

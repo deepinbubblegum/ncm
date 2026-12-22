@@ -1,0 +1,25 @@
+{
+  "set": "code_th",
+  "windows_file": "eval_data\\code_th_lang_gate.jsonl",
+  "window_seed": 0,
+  "windows": 29,
+  "pretokenizer": "thai_code_v2",
+  "tok_ckpt": "G:/My Drive/ncm_thai_en_code/outputs_med512_v3/tokenizer/tokenizer_best.pt",
+  "gen_ckpt": "G:/My Drive/ncm_thai_en_code/outputs_med512_v3/generator_base/generator_best.pt",
+  "chars_per_window": 1513.2,
+  "all_clean": {
+    "cer_pct": 0.28,
+    "thai_cer_pct": 0.49,
+    "token_acc_pct": 99.83
+  },
+  "B10": {
+    "cer_pct": 30.22,
+    "thai_cer_pct": 66.48,
+    "token_acc_pct": 78.15
+  },
+  "B11": {
+    "cer_pct": 11.29,
+    "thai_cer_pct": 28.67,
+    "token_acc_pct": 93.25
+  }
+}
