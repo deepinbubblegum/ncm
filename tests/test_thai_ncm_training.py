@@ -1191,5 +1191,36 @@ class TestThaiNCMTraining(unittest.TestCase):
             self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["best.pt"])
             self.assertEqual(torch.load(path, weights_only=False)["step"], 4)
 
+    def test_script_guard(self):
+        from types import SimpleNamespace
+        from utils.code_guards import apply_script_guard, python_literal_byte_mask, thai_token_mask
+        pieces = ["def f(x):\n", "    if x:\n", "        return ", "\"", "ก", "\"", "\n", "    return ", "ข",
+                  "y", "\n", "    for i in x:\n", "        pass  # ", "ค", "\n", "x"]
+        vocab = {i: t.encode() for i, t in enumerate(pieces)}
+        vocab[len(vocab)] = "ก".encode()[:2]  # lead bytes of a Thai char only
+        tok = SimpleNamespace(vocab=vocab)
+        V = len(vocab)
+        mask = thai_token_mask(tok, V)
+        self.assertEqual([i for i in range(V) if mask[i]], [4, 8, 13, V - 1])
+
+        L = len(pieces)
+        logits = torch.zeros(1, L, V)
+        logits[0, torch.arange(L), torch.arange(L)] = 2.0  # the draft is the pieces in order
+        logits[0, 8, 9] = 1.0                              # second choice at the Thai-in-code slot
+        out = apply_script_guard(logits, tok, mask).argmax(-1)[0].tolist()
+        self.assertEqual(out[8], 9)                        # Thai after `return` is code: masked
+        self.assertEqual((out[4], out[13]), (4, 13))       # Thai in a string and a comment stays
+        self.assertEqual(out[:8] + out[9:], list(range(8)) + list(range(9, L)))
+
+        prose = torch.zeros(1, 3, V)
+        prose[0, :, 8] = 2.0  # no Python lines: guard off
+        self.assertTrue(torch.equal(apply_script_guard(prose, tok, mask), prose))
+
+        # a window that starts inside a docstring: the closing quotes must not open a string
+        data = "ข้อความ\n    \"\"\"\n    if x:\n        return 1\n    for i in x:\n        pass\n".encode()
+        lit = python_literal_byte_mask(data)
+        self.assertTrue(all(lit[: data.index(b'\"\"\"') + 3]))
+        self.assertFalse(any(lit[data.index(b"if x"):]))
+
 if __name__ == "__main__":
     unittest.main()

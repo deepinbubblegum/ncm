@@ -172,6 +172,10 @@ class Generator:
                 print(f"warning: torch.compile disabled due to: {e}")
                 options.compile = False
         self.pick_tokens = picker if exempt_mask is not None else fuse_token_picker(picker, frequency, deficit, adjacency, self.allowance)
+        self.thai_mask = None
+        if bool(settings.get('script_guard', False)):  # v4.1: needs the host-side draft text, so no CUDA graphs
+            from utils.code_guards import thai_token_mask
+            self.thai_mask = thai_token_mask(self.tokenizer.pre_tokenizer, int(config.tokenizer.vqvae.in_vocab_size))
         self.refiner = None
         self.refiner_ident_mask = None
         self.refiner_conf_threshold = float(settings.get('refiner_conf_threshold', 0.0) or 0.0)
@@ -188,7 +192,8 @@ class Generator:
                 in_vocab = int(config.tokenizer.vqvae.in_vocab_size)
                 self.refiner_ident_mask = build_ascii_ident_token_mask(self.tokenizer.pre_tokenizer, in_vocab, device=self.device)
             print(f"loaded CausalTokenRefiner from {ref_path} (mode={self.refiner_mode}, prefix_copy={self.refiner.use_prefix_copy}, gate={float(self.refiner.gate.item()):.4f})")
-        use_graphs = bool(getattr(options, "cuda_graphs", False)) and is_cuda and compiled and (self.refiner is None)
+        use_graphs = (bool(getattr(options, "cuda_graphs", False)) and is_cuda and compiled and (self.refiner is None)
+                      and self.thai_mask is None)
         if bool(getattr(options, "cuda_graphs", False)) and is_cuda and not compiled:
             print("warning: disabling CUDA graphs because compile is disabled/unavailable")
         self.generate_tokens = CUDAGraphRunner(self._generate) if use_graphs else self._generate
@@ -219,10 +224,16 @@ class Generator:
                         base_tokens=base_tok, prefix_ids=prefix, prefix_pad_mask=pfx_pad,
                         ident_token_mask=self.refiner_ident_mask, conf_threshold=self.refiner_conf_threshold,
                     )
-                    tokens = self.pick_tokens(ref_logits)
+                    tokens = self.pick_tokens(self._script_guard(ref_logits))
             else:
-                tokens = self.pick_tokens(self.decoder(final_latent))
+                tokens = self.pick_tokens(self._script_guard(self.decoder(final_latent)))
         return (tokens, latent) if self.trajectory else tokens
+
+    def _script_guard(self, logits):
+        if self.thai_mask is None:
+            return logits
+        from utils.code_guards import apply_script_guard
+        return apply_script_guard(logits, self.tokenizer.pre_tokenizer, self.thai_mask)
 
     def decode(self, ids, *, cut_at_eos=None):
         ids = list(ids)

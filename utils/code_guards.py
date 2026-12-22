@@ -479,3 +479,130 @@ def rerank_code_candidates(
                 "logprob": lp,
             }
     return best_idx, cand_list[best_idx], best_meta
+
+
+# ---------------------------------------------------------------------------
+# Script guard (v4.1): no Thai tokens in the code part of a Python window.
+# The generator predicts VQ codes; Thai text only appears when the VQ-VAE decoder turns the latent into BPE
+# logits, so the guard works on those logits before token picking. Thai stays allowed inside strings and
+# comments (docstrings), and in any window that does not look like Python.
+# ---------------------------------------------------------------------------
+
+_CODE_LINE_RE = re.compile(
+    r"^\s*(def|class)\s+\w+.*:\s*$"
+    r"|^\s*(import|from)\s+[\w.]+"
+    r"|^\s*return\b"
+    r"|^\s+(if|elif|else|for|while|with|try|except|finally)\b.*:\s*$"
+)
+MIN_CODE_LINES = 3  # a 512-token Python window has far more; Thai/English prose has none of these line shapes
+
+
+def thai_token_mask(pre_tokenizer, vocab_size: int) -> torch.Tensor:
+    """[vocab_size] bool, True = BPE token that holds a Thai character or the lead bytes of one (E0 B8 / E0 B9).
+
+    shortcut: tokens made only of UTF-8 continuation bytes are not masked (cannot tell Thai from other scripts);
+    count what still leaks before widening this."""
+    mask = torch.zeros(vocab_size, dtype=torch.bool)
+    for tid, raw in (getattr(pre_tokenizer, "vocab", None) or {}).items():
+        if not 0 <= int(tid) < vocab_size or not isinstance(raw, (bytes, bytearray)):
+            continue
+        raw = bytes(raw)
+        if (b"\xe0\xb8" in raw or b"\xe0\xb9" in raw or raw.endswith(b"\xe0")
+                or any("\u0e00" <= ch <= "\u0e7f" for ch in raw.decode("utf-8", errors="ignore"))):
+            mask[int(tid)] = True
+    return mask
+
+
+def _scan_literals(data: bytes) -> list[bool]:
+    out = [False] * len(data)
+    i, n = 0, len(data)
+    while i < n:
+        c = data[i]
+        if c == 0x23:  # '#': comment to end of line
+            j = data.find(b"\n", i)
+            j = n if j < 0 else j
+            out[i:j] = [True] * (j - i)
+            i = j
+        elif c in (0x22, 0x27):  # quote
+            q = data[i:i + 3]
+            if q in (b'"""', b"'''"):
+                j = data.find(q, i + 3)
+                j = n if j < 0 else j + 3
+            else:
+                j = i + 1
+                while j < n and data[j] != c and data[j] != 0x0A:
+                    j += 2 if data[j] == 0x5C else 1
+                j = min(n, j + 1) if j < n and data[j] == c else j  # unterminated: ends at the newline
+            out[i:j] = [True] * (j - i)
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _code_line_count(data: bytes, lit: Sequence[bool]) -> int:
+    hits, pos = 0, 0
+    for line in data.split(b"\n"):
+        if pos < len(lit) and not lit[pos] and _CODE_LINE_RE.match(line.decode("utf-8", errors="ignore")):
+            hits += 1
+        pos += len(line) + 1
+    return hits
+
+
+def python_literal_byte_mask(data: bytes) -> list[bool]:
+    """Per byte: True inside a Python string or comment, delimiters included.
+
+    A small scanner instead of `tokenize`, which gives up on the broken code a draft often is. Quotes, `#`,
+    `\\` and newlines are ASCII and never occur inside a multi-byte UTF-8 sequence, so bytes are safe to scan.
+    A window may start inside a docstring: then the scan is also tried from after the first triple quote, and
+    the reading with more Python-shaped lines outside literals wins."""
+    best = _scan_literals(data)
+    cuts = [k for k in (data.find(b'"""'), data.find(b"'''")) if k >= 0]
+    if cuts:
+        k = min(cuts) + 3
+        alt = [True] * k + _scan_literals(data[k:])
+        if _code_line_count(data, alt) > _code_line_count(data, best):
+            best = alt
+    return best
+
+
+def looks_like_python(text: str, literal: Sequence[bool] | None = None) -> bool:
+    """True if the window has at least MIN_CODE_LINES Python-shaped lines outside strings/comments."""
+    data = text.encode("utf-8")
+    lit = python_literal_byte_mask(data) if literal is None else literal
+    return _code_line_count(data, lit) >= MIN_CODE_LINES
+
+
+def script_guard_allowed(draft_ids: Sequence[int], pre_tokenizer) -> list[bool] | None:
+    """None = not a Python window (no guard). Else per position: True = Thai allowed (string/comment)."""
+    vocab = getattr(pre_tokenizer, "vocab", None) or {}
+    pieces = [bytes(vocab.get(int(t), b"")) for t in draft_ids]
+    data = b"".join(pieces)
+    lit = python_literal_byte_mask(data)
+    if _code_line_count(data, lit) < MIN_CODE_LINES:
+        return None
+    allowed, pos = [], 0
+    for p in pieces:
+        allowed.append(any(lit[pos:pos + len(p)]))
+        pos += len(p)
+    return allowed
+
+
+def apply_script_guard(logits: torch.Tensor, pre_tokenizer, thai_mask: torch.Tensor,
+                       draft_ids: torch.Tensor | None = None) -> torch.Tensor:
+    """Mask Thai tokens at code positions of Python windows. logits [B, L, V]; the draft is the argmax."""
+    draft = (logits.argmax(-1) if draft_ids is None else draft_ids).tolist()
+    out = None
+    V = logits.size(-1)
+    ban = thai_mask[:V].to(logits.device)
+    for b, row in enumerate(draft):
+        allowed = script_guard_allowed(row, pre_tokenizer)
+        if allowed is None:
+            continue
+        code_pos = torch.tensor([not a for a in allowed], dtype=torch.bool, device=logits.device)
+        if not code_pos.any():
+            continue
+        if out is None:
+            out = logits.clone()
+        out[b] = out[b].masked_fill(code_pos[:, None] & ban[None, :], float("-inf"))
+    return logits if out is None else out

@@ -116,6 +116,7 @@ def main():
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--out-json")
     ap.add_argument("--device", default=None)
+    ap.add_argument("--script-guard", action="store_true", help="v4.1: mask Thai tokens outside strings/comments of Python windows")
     args = ap.parse_args()
 
     if args.build_windows:
@@ -135,6 +136,10 @@ def main():
     meta = json.loads((Path(args.data_dir) / "meta.json").read_text(encoding="utf-8"))
     bpe = _load_bpe_from_dir(Path(args.data_dir), int(meta["vocab_size"]))
     eos, pad = int(meta.get("eos_token_id", 0)), int(meta.get("pad_token_id", 1))
+    thai_mask = None
+    if args.script_guard:
+        from utils.code_guards import thai_token_mask
+        thai_mask = thai_token_mask(bpe, int(meta["vocab_size"]))
     if args.gen_ckpt:
         _, vqvae, model = _load_vqvae_and_gen(args.config, args.tok_ckpt, args.gen_ckpt, device)
     else:
@@ -170,7 +175,8 @@ def main():
                 for k in ks:
                     runs[f"B{k}"] = rollout_b(model, vqvae, pfx, idx, k, offsets, pad, ctx_len)
             for name, codes in runs.items():
-                pred_ids, texts = _decode_idx_to_tok_ids_and_texts(vqvae, codes, bpe, eos_id=-1, ctx_len=ctx_len)
+                pred_ids, texts = _decode_idx_to_tok_ids_and_texts(vqvae, codes, bpe, eos_id=-1, ctx_len=ctx_len,
+                                                                   thai_mask=thai_mask)
                 for r, (p, txt) in enumerate(zip(pred_ids, texts)):
                     ref = refs[s + r]
                     a = acc[name]
@@ -183,7 +189,7 @@ def main():
             print(f"{min(s + args.batch_size, len(ids))}/{len(ids)} windows ({time.perf_counter() - t0:.0f}s)", flush=True)
 
     report = {"set": args.set, "windows_file": str(WINDOW_SETS[args.set]), "window_seed": SEED, "windows": len(ids), "pretokenizer": meta.get("pretokenizer"), "tok_ckpt": args.tok_ckpt,
-              "gen_ckpt": args.gen_ckpt, "chars_per_window": round(sum(map(len, refs)) / len(refs), 1)}
+              "gen_ckpt": args.gen_ckpt, "script_guard": args.script_guard, "chars_per_window": round(sum(map(len, refs)) / len(refs), 1)}
     for n, a in acc.items():
         report[n] = {"cer_pct": round(100 * a["ed"] / a["chars"], 2),
                      # no Thai in the reference (pure code): report the Thai chars the model invented instead

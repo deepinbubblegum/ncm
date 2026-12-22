@@ -179,7 +179,7 @@ def _predict_level_greedy(
 @torch.no_grad()
 def _decode_idx_to_tok_ids_and_texts(
     vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: int, ctx_len: int,
-    prefix_head=None, pfx: torch.Tensor | None = None, pad_id: int = 1,
+    prefix_head=None, pfx: torch.Tensor | None = None, pad_id: int = 1, thai_mask: torch.Tensor | None = None,
 ) -> tuple[list[list[int]], list[str]]:
     vq = vqvae.vq
     B = idx_seq.size(0)
@@ -196,6 +196,9 @@ def _decode_idx_to_tok_ids_and_texts(
         base = vqvae.decoder.output_layer(dec_h)
         logits = prefix_head(dec_h, base, vqvae.decoder.output_layer, vqvae.encoder.wte, pfx, pfx == int(pad_id),
                              use_prompt=prefix_head.use_prompt)
+    if thai_mask is not None:  # v4.1 script guard: no Thai tokens in the code part of Python windows
+        from utils.code_guards import apply_script_guard
+        logits = apply_script_guard(logits, pre_tok, thai_mask)
     tok_ids = logits.argmax(dim=-1).tolist()
     trimmed_ids, texts = [], []
     for row in tok_ids:
@@ -452,6 +455,7 @@ def run_sft_level_ab(
     save_ids: bool = False,
     strip_docstring: bool = False,
     prefix_head_ckpt: str | None = None,
+    script_guard: bool = False,
 ) -> dict:
     cfg, vqvae, model = _load_vqvae_and_gen(model_cfg, tok_ckpt, gen_ckpt, device)
     vq = vqvae.vq
@@ -462,6 +466,10 @@ def run_sft_level_ab(
     st = getattr(pre_tok, "special_tokens", {}) or {}
     eos_id = int(getattr(pre_tok, "eos_token_id", 0) or 0)
     pad_id = int(getattr(pre_tok, "pad_token_id", 1) or 1)
+    thai_mask = None
+    if script_guard:
+        from utils.code_guards import thai_token_mask
+        thai_mask = thai_token_mask(pre_tok, int(vq_node.in_vocab_size))
     u_tok, a_tok = st.get("user_token", ""), st.get("assistant_token", "")
     ans_s, ans_e = st.get("answer_start", "<|answer|>"), st.get("answer_end", "<|/answer|>")
 
@@ -533,7 +541,7 @@ def run_sft_level_ab(
         for s in range(0, n_probs, bs):
             ids_c, txts_c = _decode_idx_to_tok_ids_and_texts(
                 vqvae, idx_cpu[s : s + bs].to(device), pre_tok, eos_id, ctx_len,
-                prefix_head=prefix_head, pfx=pfx_all[s : s + bs].to(device), pad_id=pad_id,
+                prefix_head=prefix_head, pfx=pfx_all[s : s + bs].to(device), pad_id=pad_id, thai_mask=thai_mask,
             )
             all_ids.extend(ids_c)
             all_txts.extend(txts_c)
@@ -740,12 +748,14 @@ def main():
     ap.add_argument("--ks", default=None, help="Comma-separated k values to run (default: all levels)")
     ap.add_argument("--save-ids", action="store_true", help="Store clean/pred BPE ids of the captured B(k) for offline analysis")
     ap.add_argument("--prefix-head", default=None, help="prompt_head_best.pt from train_prompt_decoder.py: decode with the prompt-conditioned head (v4)")
+    ap.add_argument("--script-guard", action="store_true",
+                    help="v4.1: mask Thai BPE tokens outside strings/comments of Python windows (refiner path not covered)")
     ap.add_argument("--strip-docstring", action="store_true", help="Remove the entry function's docstring from the target")
     args = ap.parse_args()
 
     set_seed(args.seed)
     device = get_device(args.device)
-    report: dict = {"device": str(device), "prefix_head": args.prefix_head}
+    report: dict = {"device": str(device), "prefix_head": args.prefix_head, "script_guard": args.script_guard}
 
     if args.base_config and args.base_tok_ckpt and args.base_gen_ckpt:
         report["base_unconditional"] = run_base_unconditional(
@@ -762,7 +772,7 @@ def main():
             batch_size=args.batch_size,
             ks=[int(x) for x in args.ks.split(",")] if args.ks else None,
             save_ids=args.save_ids, strip_docstring=args.strip_docstring,
-            prefix_head_ckpt=args.prefix_head,
+            prefix_head_ckpt=args.prefix_head, script_guard=args.script_guard,
         )
 
     out_p = Path(args.out_json)
