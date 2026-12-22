@@ -118,7 +118,6 @@ def _predict_level_greedy(
     rope_p,
     prefix_kv,
     level_acum: int,
-    unmask_steps: int = 0,
 ) -> torch.Tensor:
     B, P = prefix_emb.size(0), model.prefix_len
     dev = prefix_emb.device
@@ -173,9 +172,6 @@ def _predict_level_greedy(
     hi = prev_idx + (1 - model._lvl_first)
     rope_k = (getattr(model, f"rope_cos_gen_{hi}"), getattr(model, f"rope_sin_gen_{hi}")) if model.use_rope else None
     lvl_mask = torch.zeros(1, 1, L_cur, P + L_cur, device=dev) + F.pad(pbias, (0, L_cur))
-    if model.use_unmask and lvl_i in model.unmask_levels:
-        k_steps = int(unmask_steps) if int(unmask_steps) > 0 else 1
-        return model.predict_level_unmask_kv(lvl_i, x, prefix_kv, lvl_mask, rope_k, hi, steps=k_steps)
     logits = model._kv_level(x, prefix_kv, lvl_mask, rope_k, hi)
     return logits.argmax(dim=-1)
 
@@ -451,7 +447,6 @@ def run_sft_level_ab(
     timeout_s: float = 3.0,
     refiner_ckpt: str | None = None,
     refiner_conf_threshold: float = 0.0,
-    unmask_steps: int = 0,
     batch_size: int = 16,
     ks: list[int] | None = None,
     save_ids: bool = False,
@@ -577,7 +572,6 @@ def run_sft_level_ab(
                     lvl_acum += int(model.levels[i])
             pred_k = _predict_level_greedy(
                 model, k, x_in, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum,
-                unmask_steps=unmask_steps,
             )
             out[s:e, offsets[k][0] : offsets[k][1]] = pred_k.cpu()
         return out
@@ -598,7 +592,6 @@ def run_sft_level_ab(
                 else:
                     cur_c = _predict_level_greedy(
                         model, i, x_in_b, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum_b,
-                        unmask_steps=unmask_steps,
                     )
                     out[s:e, offsets[i][0] : offsets[i][1]] = cur_c.cpu()
                 z_hat_b, x_in_b = vq.get_next_autoregressive_input(i, z_hat_b, vq.embeddings[i](cur_c))
@@ -689,7 +682,7 @@ def run_sft_level_ab(
         for ck in sorted(capture_ks):
             mat = mode_b_eval_matrix.get(str(ck))
             if mat:
-                print(f"\n=== Mode B(k={ck}) 4-way Eval Matrix (unmask_steps={unmask_steps}) ===")
+                print(f"\n=== Mode B(k={ck}) 4-way Eval Matrix ===")
                 for mname in ("raw", "guard", "refiner", "refiner_guard"):
                     if mname in mat:
                         sc = mat[mname]
@@ -737,7 +730,6 @@ def main():
     ap.add_argument("--sft-gen-ckpt", default=None, help="Stage 3 generator_think_sft/generator.pt")
     ap.add_argument("--refiner-ckpt", default=None, help="Optional Prompt-Copy CausalTokenRefiner checkpoint")
     ap.add_argument("--refiner-conf-threshold", type=float, default=0.0, help="Optional confidence gate for refiner")
-    ap.add_argument("--unmask-steps", type=int, default=0, help="MaskGIT unmask steps for unmask-enabled levels (1 = parallel control, 8 = iterative)")
     ap.add_argument("--batch-size", type=int, default=16, help="Chunk batch size to prevent OOM on humaneval_th (n=164)")
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--benchmark-jsonl", default="eval_data/thai_code_pass1.jsonl")
@@ -767,7 +759,7 @@ def main():
             args.sft_config, args.sft_tok_ckpt, args.sft_gen_ckpt, args.data_dir, args.benchmark_jsonl,
             device=device, timeout_s=args.timeout,
             refiner_ckpt=args.refiner_ckpt, refiner_conf_threshold=args.refiner_conf_threshold,
-            unmask_steps=args.unmask_steps, batch_size=args.batch_size,
+            batch_size=args.batch_size,
             ks=[int(x) for x in args.ks.split(",")] if args.ks else None,
             save_ids=args.save_ids, strip_docstring=args.strip_docstring,
             prefix_head_ckpt=args.prefix_head,

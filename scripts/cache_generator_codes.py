@@ -64,7 +64,6 @@ def main():
     device = get_device(args.device)
     ks = [int(x) for x in args.ks.split(",")]
     cfg, vqvae, model = _load_vqvae_and_gen(args.sft_config, args.tok_ckpt, args.gen_ckpt, device)
-    assert not getattr(model, "use_unmask", False), "cache must use the plain generator (no unmask pilot)"
     vq = vqvae.vq
     ctx_len = int((cfg.vqvae if "vqvae" in cfg else cfg.tokenizer.vqvae).context_length)
     offsets, cur = [], 0

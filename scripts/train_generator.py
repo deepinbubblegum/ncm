@@ -17,7 +17,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
 import json
-import math
 import time
 from pathlib import Path
 
@@ -291,52 +290,12 @@ def compute_loss(
     else:
         target_in = ncm_in
 
-    unmask_inputs = None
-    unmask_loss_masks: dict[int, torch.Tensor] = {}
-    if model.use_unmask and model.unmask_levels:
-        unmask_inputs = {}
-        full_mask_prob = float(getattr(cfg.train, "unmask_full_prob", 0.2))
-        mask_sched = str(getattr(cfg.train, "unmask_ratio_schedule", "cosine") or "cosine").lower()
-        lvl_off = 0
-        for lvl_id, lvl_len in enumerate(model.levels):
-            li = int(lvl_len)
-            end = lvl_off + li
-            if lvl_id in model.unmask_levels:
-                if training:
-                    u = torch.rand((B, 1), device=target_x.device)
-                    if mask_sched == "cosine":
-                        rates = torch.cos(u * (math.pi / 2.0))
-                    else:
-                        rates = u
-                    force_full = torch.rand((B, 1), device=target_x.device) < full_mask_prob
-                    rates = torch.where(force_full, torch.ones_like(rates), rates)
-                    m_k = torch.rand((B, li), device=target_x.device) < rates
-                    # Guarantee at least 1 masked position per row so loss never divides by 0.
-                    empty = ~m_k.any(dim=1)
-                    if empty.any():
-                        rand_col = torch.randint(0, li, (int(empty.sum().item()),), device=target_x.device)
-                        m_k[empty, rand_col] = True
-                else:
-                    # Eval always uses all-masked (K=1 equivalent) so val_loss across steps stays comparable.
-                    m_k = torch.ones((B, li), dtype=torch.bool, device=target_x.device)
-                unmask_inputs[lvl_id] = (idx_tgt[:, lvl_off:end], m_k)
-                unmask_loss_masks[lvl_id] = m_k
-            lvl_off = end
-
     fwd = forward_model if forward_model is not None else model
     if model.use_ctx_encoder:
-        logits = (
-            fwd(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask, unmask_inputs=unmask_inputs)
-            if unmask_inputs is not None
-            else fwd(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask)
-        )
+        logits = fwd(target_in, prefix_ids=prefix_tokens[:, :prefix_len], prefix_pad_mask=prefix_pad_mask)
     else:
         inp = torch.cat([z_prefix, target_in], dim=1)
-        logits = (
-            fwd(inp, prefix_pad_mask=prefix_pad_mask, unmask_inputs=unmask_inputs)
-            if unmask_inputs is not None
-            else fwd(inp, prefix_pad_mask=prefix_pad_mask)
-        )
+        logits = fwd(inp, prefix_pad_mask=prefix_pad_mask)
 
     if layout is None:
         vocab_sizes, level_slices = build_target_layout(model, cfg)
@@ -364,7 +323,6 @@ def compute_loss(
     # Fast path when uniform vocab, unweighted, and per-level stats aren't requested.
     if (
         not return_per_level
-        and not unmask_loss_masks
         and level_weights is None
         and content_weights is None
         and len(set(vocab_sizes)) == 1
@@ -380,17 +338,14 @@ def compute_loss(
     total_weighted = logits.new_zeros((), dtype=torch.float32)
     weight_sum = logits.new_zeros((), dtype=torch.float32)
     for k, (lvl_id, start, end, vs) in enumerate(level_slices):
-        m_k = unmask_loss_masks.get(lvl_id)
-        if content_weights is not None or m_k is not None:
+        if content_weights is not None:
             tok_ce = F.cross_entropy(
                 logits[:, start:end, :vs].reshape(-1, vs),
                 targets[:, start:end].reshape(-1),
                 label_smoothing=label_smoothing,
                 reduction="none",
             ).reshape(B, end - start)
-            cw = content_weights[k] if content_weights is not None else torch.ones((B, end - start), device=logits.device, dtype=torch.float32)
-            if m_k is not None:
-                cw = cw * m_k.float()
+            cw = content_weights[k]
             li = (tok_ce.float() * cw).sum() / cw.sum().clamp_min(1.0)
         else:
             li = F.cross_entropy(
@@ -550,81 +505,6 @@ def preview_conditional_samples(model, vqvae, tok, cfg, device, *, eos_id: int, 
             model.train()
 
 
-@torch.no_grad()
-def _eval_unmask_probe_nonpad(model, val_data, cfg, device, *, pad_id: int = 1, max_samples: int = 64, batch_size: int = 8) -> dict | None:
-    """Measure non-pad L11 masked CE at r=1.0 vs r=0.1 (deterministic seed) to confirm model uses revealed codes."""
-    if not model.use_unmask or not model.unmask_levels or max(model.unmask_levels) not in model.unmask_levels:
-        return None
-    vqvae = model.vqvae_local[0]
-    vq = vqvae.vq
-    target_lv = max(model.unmask_levels)
-    prefix_len = int(cfg.model.prefix_len)
-    n_val = min(int(max_samples), len(val_data["target_ids"]))
-    if n_val <= 0:
-        return None
-    was_training = model.training
-    model.eval()
-    rng_cpu = torch.random.get_rng_state()
-    rng_cuda = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
-    results = {}
-    try:
-        for r in (1.0, 0.1):
-            torch.manual_seed(2026)
-            if device.type == "cuda":
-                torch.cuda.manual_seed_all(2026)
-            loss_sum = 0.0
-            tok_cnt = 0
-            for s in range(0, n_val, batch_size):
-                pfx = val_data["prefix_ids"][s:s + batch_size].to(device=device, dtype=torch.long)
-                tgt = val_data["target_ids"][s:s + batch_size].to(device=device, dtype=torch.long)
-                pm = pfx == int(pad_id)
-                idx = vqvae.encode(tgt)
-                ncm_in = vq.idx_to_ncm_input(idx)
-                l0_in = model.build_l0_ar_input(idx[:, : int(model.levels[0])], dtype=ncm_in.dtype)
-                z_p = _encode_prefix_embeddings(model, vqvae, pfx, cfg)
-                inp = torch.cat([z_p, l0_in, ncm_in], dim=1)
-                unm_in = {}
-                off = 0
-                tgt_slice = None
-                for lv, ll in enumerate(model.levels):
-                    end = off + int(ll)
-                    if lv in model.unmask_levels:
-                        m = torch.rand((pfx.size(0), int(ll)), device=device) < r
-                        if not m.any():
-                            m[0, 0] = True
-                        unm_in[lv] = (idx[:, off:end], m)
-                        if lv == target_lv:
-                            tgt_slice = (off, end, int(ll), m)
-                    off = end
-                with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
-                    logits = model(inp, prefix_pad_mask=pm, unmask_inputs=unm_in)
-                off_t, end_t, li_t, m_t = tgt_slice
-                vs = int(vq.vqvae_vocab_sizes[target_lv])
-                # Exclude pad tokens (requires compression_factor==1 alignment on finest level).
-                nonpad = (tgt != int(pad_id)) if tgt.size(1) == li_t else torch.ones_like(m_t)
-                active = m_t & nonpad
-                if active.any():
-                    ce = F.cross_entropy(
-                        logits[:, off_t:end_t, :vs].reshape(-1, vs),
-                        idx[:, off_t:end_t].reshape(-1),
-                        reduction="none",
-                    ).reshape(pfx.size(0), li_t)
-                    loss_sum += float((ce.float() * active.float()).sum().item())
-                    tok_cnt += int(active.sum().item())
-            results[r] = loss_sum / max(tok_cnt, 1)
-    finally:
-        torch.random.set_rng_state(rng_cpu)
-        if rng_cuda is not None:
-            torch.cuda.set_rng_state_all(rng_cuda)
-        if was_training:
-            model.train()
-    r10, r01 = results[1.0], results[0.1]
-    drop_pct = ((r10 - r01) / max(r10, 1e-8)) * 100.0
-    mn = float(model.unmask_mask_embs[str(target_lv)].detach().float().norm().item())
-    pn = float(model.unmask_code_projs[str(target_lv)].weight.detach().float().norm().item())
-    return {"r10": round(r10, 4), "r01": round(r01, 4), "drop_pct": round(drop_pct, 2), "mask_norm": round(mn, 4), "proj_norm": round(pn, 4)}
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -691,27 +571,7 @@ def main():
     )
     if device.type == "cuda":
         adamw_kwargs["fused"] = True
-    unmask_lr_mult = float(cfg.train.get("unmask_lr_mult", 1.0) or 1.0)
-    if model.use_unmask and unmask_lr_mult != 1.0:
-        unm_params, base_params = [], []
-        for pname, p in model.named_parameters():
-            if not p.requires_grad:
-                continue
-            if pname.startswith(("unmask_mask_embs.", "unmask_code_projs.")):
-                unm_params.append(p)
-            else:
-                base_params.append(p)
-        param_groups = [
-            {"params": base_params, "lr_scale": 1.0},
-            {"params": unm_params, "lr_scale": unmask_lr_mult},
-        ]
-        print(f"optimizer param groups: backbone={len(base_params)} (1x), unmask={len(unm_params)} ({unmask_lr_mult:g}x)")
-        optimizer = torch.optim.AdamW(param_groups, **adamw_kwargs)
-    else:
-        optimizer = torch.optim.AdamW(
-            (p for p in model.parameters() if p.requires_grad),
-            **adamw_kwargs,
-        )
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), **adamw_kwargs)
     use_scaler = device.type == "cuda" and bool(cfg.train.amp) and str(cfg.train.amp_dtype) == "fp16"
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
@@ -778,7 +638,7 @@ def main():
     for step in range(start_step, total_steps):
         lr = cosine_lr(step, total_steps, float(cfg.train.lr), float(cfg.train.min_lr), int(cfg.train.warmup_steps))
         for pg in optimizer.param_groups:
-            pg["lr"] = lr * float(pg.get("lr_scale", 1.0))
+            pg["lr"] = lr
 
         for _ in range(grad_accum):
             if data_mode == "conditional":
@@ -844,14 +704,6 @@ def main():
             lvl_str = " ".join(f"{k}={v:.2f}" for k, v in metrics.get("val_loss_per_level", {}).items())
             ema_tag = " [EMA]" if ema is not None else ""
             print(f"eval step {step+1}{ema_tag}: val_loss={val_loss:.4f} | {lvl_str}")
-            if model.use_unmask and data_mode == "conditional":
-                try:
-                    p_stats = _eval_unmask_probe_nonpad(model, val_data, cfg, device, pad_id=pad_id)
-                    if p_stats:
-                        print(f"  [unmask probe non-pad] L11 r=1.0: {p_stats['r10']:.4f} | r=0.1: {p_stats['r01']:.4f} | drop={p_stats['drop_pct']:.1f}% | mask_norm={p_stats['mask_norm']:.3f} proj_norm={p_stats['proj_norm']:.3f}")
-                        metrics["unmask_probe"] = p_stats
-                except Exception as e:
-                    print(f"  [unmask probe skipped: {e}]")
             history.append({"step": step + 1, "ema": ema is not None, **metrics})
             if val_loss < best_val:
                 best_val = val_loss

@@ -202,31 +202,6 @@ class NextConceptTransformer(Transformer):
                 nn.init.zeros_(conv.weight)
                 nn.init.zeros_(conv.bias)
 
-        # Optional MaskGIT-style iterative unmasking within selected levels (default off; zero-init = exact step-0 identity).
-        self.use_unmask = bool(getattr(config, 'use_unmask', False))
-        self.unmask_levels = (
-            {int(lv) for lv in getattr(config, 'unmask_levels', [])}
-            if self.use_unmask else set()
-        )
-        if self.use_unmask and self.unmask_levels:
-            vq_dim = self.vqvae_local[0].embed_dim
-            m_init_std = float(getattr(config, 'unmask_mask_emb_init_std', 0.0) or 0.0)
-            self.unmask_mask_embs = nn.ParameterDict({
-                str(lv): nn.Parameter(
-                    torch.randn(1, 1, n_embd) * m_init_std if m_init_std > 0.0 else torch.zeros(1, 1, n_embd)
-                )
-                for lv in sorted(self.unmask_levels)
-            })
-            self.unmask_code_projs = nn.ModuleDict({
-                str(lv): nn.Linear(vq_dim, n_embd, bias=False)
-                for lv in sorted(self.unmask_levels)
-            })
-            for proj in self.unmask_code_projs.values():
-                nn.init.zeros_(proj.weight)
-        else:
-            self.unmask_mask_embs = None
-            self.unmask_code_projs = None
-
         if config.use_level_encoding:
             self.transformer.update(dict(
                 wle = nn.Embedding(len(self.levels) - (0 if self.query_level0 else 1), n_embd)
@@ -410,73 +385,7 @@ class NextConceptTransformer(Transformer):
             h = block(h, attn_mask=ctx_mask, rope_cos_sin=rope_p)
         return self.ctx_ln(h)
 
-    def apply_unmask_to_level(self, x_lvl, level_id, revealed_idx=None, mask=None):
-        """Add zero-init mask embedding (masked positions) or per-level projected code embedding (revealed positions)."""
-        if not self.use_unmask or level_id not in self.unmask_levels:
-            return x_lvl
-        key = str(level_id)
-        m_emb = self.unmask_mask_embs[key].to(dtype=x_lvl.dtype, device=x_lvl.device)
-        if mask is None or revealed_idx is None:
-            return x_lvl + m_emb
-        vq = self.vqvae_local[0].vq
-        c_emb = vq.embeddings[level_id](revealed_idx).to(dtype=x_lvl.dtype)
-        r_emb = self.unmask_code_projs[key](c_emb)
-        delta = torch.where(mask.unsqueeze(-1), m_emb, r_emb)
-        return x_lvl + delta
-
-    def _apply_unmask_multi(self, x, unmask_inputs):
-        if not self.use_unmask or not self.unmask_levels:
-            return x
-        chunks = []
-        offset = 0
-        for i, level in enumerate(self.levels[self._lvl_first:]):
-            lvl_id = i + self._lvl_first
-            chunk = x[:, offset:offset + level, :]
-            if lvl_id in self.unmask_levels:
-                if unmask_inputs is not None and lvl_id in unmask_inputs:
-                    rev_idx, mask = unmask_inputs[lvl_id]
-                    chunk = self.apply_unmask_to_level(chunk, lvl_id, rev_idx, mask)
-                else:
-                    # Default (e.g. eval/K=1): all positions masked.
-                    chunk = self.apply_unmask_to_level(chunk, lvl_id, None, None)
-            chunks.append(chunk)
-            offset += level
-        return torch.cat(chunks, dim=1)
-
-    @torch.no_grad()
-    def predict_level_unmask_kv(self, level_id, x_lvl, prefix_kv, lvl_mask, rope_k, hidx, steps=8):
-        """Greedy MaskGIT-style iterative unmasking inside one level using a cosine schedule (steps=1 = parallel control)."""
-        B, L_cur, _ = x_lvl.shape
-        dev = x_lvl.device
-        K = max(1, int(steps))
-        committed = torch.zeros((B, L_cur), dtype=torch.long, device=dev)
-        is_masked = torch.ones((B, L_cur), dtype=torch.bool, device=dev)
-        for t in range(K):
-            x_cur = self.apply_unmask_to_level(x_lvl, level_id, committed, is_masked)
-            logits = self._kv_level(x_cur, prefix_kv, lvl_mask, rope_k, hidx)
-            log_p = F.log_softmax(logits.float(), dim=-1)
-            conf, cand = log_p.max(dim=-1)
-            if t == K - 1:
-                committed = torch.where(is_masked, cand, committed)
-                break
-            n_rem = int(math.floor(L_cur * math.cos(((t + 1) / K) * (math.pi / 2.0))))
-            n_rem = max(0, min(L_cur, n_rem))
-            for b in range(B):
-                m_idx = is_masked[b].nonzero(as_tuple=False).flatten()
-                n_cur = int(m_idx.numel())
-                n_keep = max(0, n_cur - n_rem)
-                if n_keep <= 0:
-                    continue
-                if n_keep >= n_cur:
-                    pick = m_idx
-                else:
-                    top_rel = torch.topk(conf[b, m_idx], k=n_keep, dim=0).indices
-                    pick = m_idx[top_rel]
-                committed[b, pick] = cand[b, pick]
-                is_masked[b, pick] = False
-        return committed
-
-    def forward(self, x, prefix_ids=None, prefix_pad_mask=None, unmask_inputs=None):
+    def forward(self, x, prefix_ids=None, prefix_pad_mask=None):
         if self.use_ctx_encoder:
             assert prefix_ids is not None, "ctx_encoder requires prefix_ids"
             prefix_emb = self._encode_context(prefix_ids)
@@ -488,8 +397,6 @@ class NextConceptTransformer(Transformer):
                 x = x + self.wpe(self.wp_1L)
             if self.config.use_level_encoding:
                 x = x + self.transformer.wle(self.lvl_1L)
-            if self.use_unmask:
-                x = self._apply_unmask_multi(x, unmask_inputs)
             return self._run_stack(prefix_emb, x, prefix_pad_mask)
 
         z_prefix = x[:, :self.prefix_len, :]
@@ -507,9 +414,6 @@ class NextConceptTransformer(Transformer):
 
         if self.config.use_level_encoding:
             x += self.transformer.wle(self.lvl_1L)
-
-        if self.use_unmask:
-            x = self._apply_unmask_multi(x, unmask_inputs)
 
         return self._run_stack(prefix_emb, x, prefix_pad_mask)
 

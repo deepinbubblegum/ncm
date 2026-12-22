@@ -1,8 +1,0 @@
-model_config: ../../configs/train/thai_smoke_model.yaml
-checkpoint_dir: outputs/smoke/thai/assembled
-split: test
-samples: 1
-batch_size: 1
-seed: 1
-generation:
-  cut_at_eos: true
