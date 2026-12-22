@@ -119,7 +119,10 @@ def _predict_level_greedy(
     dev = prefix_emb.device
     if lvl_i == 0:
         if model.query_level0:
-            q0 = model.transformer.wte(model.build_l0_query_input(B, prefix_emb.dtype))
+            _q0 = model.build_l0_query_input(B, prefix_emb.dtype)
+            if model.use_post_upsample_conv and not model.l0_ar:
+                _q0 = model._apply_post_upsample_conv_single(_q0, 0)
+            q0 = model.transformer.wte(_q0)
             if not model.use_rope:
                 q0 = q0 + model.wpe(model.wp_1L[:, : model.levels[0]])
             if model.config.use_level_encoding:
