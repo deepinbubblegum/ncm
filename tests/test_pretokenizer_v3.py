@@ -27,7 +27,7 @@ SAMPLES = DOCS[:4] + ["ใช้Pythonเขียน is_palindrome(s) แล้
 class TestPretokenizerV3(unittest.TestCase):
     def test_resolve(self):
         r = resolve_pretokenizer({"pretokenizer": "thai_code_v3"})
-        self.assertEqual(r["word_segmenter"], "newmm")
+        self.assertEqual(r["word_segmenter"], "latte")
         self.assertEqual(r["pretokenize_pattern"], THAI_CODE_V3_PRETOKENIZE_PATTERN)
         self.assertIsNone(resolve_pretokenizer({})["word_segmenter"])  # old meta.json stays v2, no segmenter
 
@@ -65,6 +65,26 @@ class TestPretokenizerV3(unittest.TestCase):
             end = off + len(tok.vocab[i])
             self.assertFalse(any(off < c < end for c in cuts))
             off = end
+
+
+try:
+    import openthai_latte_wordseg_lite  # noqa: F401
+    HAVE_LATTE = True
+except ImportError:
+    HAVE_LATTE = False
+
+
+@unittest.skipUnless(HAVE_LATTE, "openthai_latte_wordseg_lite not installed")
+class TestLatteSegmenter(unittest.TestCase):
+    def test_lossless_and_stable(self):
+        from tokenization.bpe_tokenizer import _segment_cached
+        self.assertEqual(resolve_pretokenizer({"pretokenizer": "thai_code_v3"})["word_segmenter"], "latte")
+        for t in SAMPLES:
+            self.assertEqual("".join(split_at_thai_words(t, "latte")), t)
+        a = split_at_thai_words("ตรวจสอบรายการตัวเลขอินพุต", "latte")
+        _segment_cached.cache_clear()
+        self.assertEqual(split_at_thai_words("ตรวจสอบรายการตัวเลขอินพุต", "latte"), a)
+        self.assertIn("อินพุต", a)
 
 
 if __name__ == "__main__":

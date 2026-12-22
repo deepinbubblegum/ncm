@@ -63,9 +63,12 @@ def read_docs(data_dir: Path, which: str, n_docs: int, cache: Path) -> list[str]
     return docs
 
 
-def mark_newmm(text: str, word_tokenize) -> str:
+REF = "newmm"  # segmenter that the boundary metrics are measured against (--ref-engine)
+
+
+def mark_newmm(text: str, word_tokenize, engine="newmm") -> str:
     def seg(m):
-        return SEP.join(w for w in word_tokenize(m.group(0), engine="newmm", keep_whitespace=False) if w)
+        return SEP.join(w for w in word_tokenize(m.group(0), engine=engine, keep_whitespace=False) if w)
     return THAI_RUN.sub(seg, text)
 
 
@@ -75,7 +78,7 @@ def train_variant(docs: list[str], pattern: str, newmm: bool, vocab_size: int, w
     from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
     from tokenizers.trainers import BpeTrainer
 
-    corpus = [mark_newmm(d, word_tokenize) for d in docs] if newmm else docs
+    corpus = [mark_newmm(d, word_tokenize, newmm) for d in docs] if newmm else docs
     pre = [Split(Regex(pattern), behavior="isolated"), ByteLevel(add_prefix_space=False, use_regex=False)]
     if newmm:
         pre.insert(0, Split(Regex(SEP), behavior="removed"))
@@ -100,7 +103,7 @@ U2B = _u2b()
 
 
 def token_bytes_list(tok, text: str, newmm: bool, word_tokenize) -> list[bytes]:
-    enc = tok.encode(mark_newmm(text, word_tokenize) if newmm else text)
+    enc = tok.encode(mark_newmm(text, word_tokenize, newmm) if newmm else text)
     out = []
     for t in enc.tokens:
         out.append(t.encode("utf-8") if t in SPECIALS else bytes(U2B[c] for c in t))
@@ -125,7 +128,7 @@ def evaluate(tok, docs: list[str], newmm: bool, word_tokenize) -> dict:
         bound = set(); thai_spans = []
         for m in THAI_RUN.finditer(text):
             c = m.start(); thai_spans.append((char_byte[m.start()], char_byte[m.end()]))
-            for w in word_tokenize(m.group(0), engine="newmm", keep_whitespace=False):
+            for w in word_tokenize(m.group(0), engine=REF, keep_whitespace=False):
                 c += len(w)
                 bound.add(int(char_byte[c]))
         tok_edges = set(starts.tolist()) | set(ends.tolist())
@@ -145,7 +148,7 @@ def evaluate(tok, docs: list[str], newmm: bool, word_tokenize) -> dict:
                 cross += 1
         n_thai_chars = sum(1 for m in THAI_RUN.finditer(text) for _ in m.group(0))
         thai_chars += n_thai_chars
-        thai_words += sum(len(word_tokenize(m.group(0), engine="newmm", keep_whitespace=False)) for m in THAI_RUN.finditer(text))
+        thai_words += sum(len(word_tokenize(m.group(0), engine=REF, keep_whitespace=False)) for m in THAI_RUN.finditer(text))
         if ("def " in text or "import " in text or "return " in text) and n_thai_chars < 0.05 * len(text):
             code_chars += len(text); code_tok += len(toks)
             for m in IDENT.finditer(text):
@@ -179,6 +182,7 @@ def main():
     ap.add_argument("--val-docs", type=int, default=600)
     ap.add_argument("--vocab-size", type=int, default=32768)
     ap.add_argument("--variants", default="base,ident,newmm,both")
+    ap.add_argument("--ref-engine", default="newmm", help="segmenter for boundary metrics (newmm|latte)")
     args = ap.parse_args()
     from functools import lru_cache
     from pythainlp.tokenize import word_tokenize as _wt
@@ -187,15 +191,20 @@ def main():
     def _seg(text, engine, keep_whitespace):
         return tuple(_wt(text, engine=engine, keep_whitespace=keep_whitespace))
 
-    word_tokenize = lambda text, engine="newmm", keep_whitespace=False: list(_seg(text, engine, keep_whitespace))
+    from tokenization.bpe_tokenizer import _segment_cached
+    global REF
+    REF = args.ref_engine
+    word_tokenize = lambda text, engine="newmm", keep_whitespace=False: (
+        list(_segment_cached(text, "latte")) if engine == "latte" else list(_seg(text, engine, keep_whitespace)))
 
     data_dir, out = Path(args.data_dir), Path(args.out_dir)
     train = read_docs(data_dir, "train", args.train_docs, out / f"docs_train_{args.train_docs}.jsonl")
     val = read_docs(data_dir, "val", args.val_docs, out / f"docs_val_{args.val_docs}.jsonl")
     assert not any(SEP in d for d in train + val), "separator char appears in corpus"
     print(f"docs: train={len(train)} val={len(val)} ({sum(map(len, train)) / 1e6:.0f}M chars)", flush=True)
-    spec = {"base": (THAI_CODE_V2_PRETOKENIZE_PATTERN, False), "ident": (IDENT_V2_PATTERN, False),
-            "newmm": (THAI_CODE_V2_PRETOKENIZE_PATTERN, True), "both": (IDENT_V2_PATTERN, True)}
+    spec = {"base": (THAI_CODE_V2_PRETOKENIZE_PATTERN, None), "ident": (IDENT_V2_PATTERN, None),
+            "newmm": (THAI_CODE_V2_PRETOKENIZE_PATTERN, "newmm"), "both": (IDENT_V2_PATTERN, "newmm"),
+            "latte": (THAI_CODE_V2_PRETOKENIZE_PATTERN, "latte"), "ident_latte": (IDENT_V2_PATTERN, "latte")}
     report = {}
     for name in args.variants.split(","):
         pat, nm = spec[name]
@@ -205,7 +214,7 @@ def main():
         report[name] = evaluate(tok, val, nm, word_tokenize)
         tok.save(str(out / f"tok_{name}.json"))
         print(f"[{name}] train {t1 - t0:.0f}s eval {time.perf_counter() - t1:.0f}s", json.dumps(report[name]), flush=True)
-        (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        (out / f"report_ref_{args.ref_engine}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     keys = list(next(iter(report.values())))
     print("\n" + "metric".ljust(30) + "".join(n.rjust(10) for n in report))
     for k in keys:

@@ -9,3 +9,6 @@ datasets
 pytest
 rouge_score
 sacrebleu
+onnxruntime
+# Thai word segmenter for --pretokenizer thai_code_v3 (pin: its version decides Thai token ids)
+openthai2.0-latte-wordseg-lite @ https://huggingface.co/iapp/OpenThai2.0-LATTE-WordSeg-Lite/resolve/main/openthai2_0_latte_wordseg_lite-0.1.2-py3-none-any.whl

@@ -44,6 +44,7 @@ from tokenization.bpe_tokenizer import (
     WORD_MARK,
     mark_thai_words,
     split_at_thai_words,
+    word_segmenter_version,
 )
 
 GPT2_PRETOKENIZE = re.compile(LEGACY_GPT2_PRETOKENIZE_PATTERN)
@@ -275,6 +276,35 @@ def cache_texts(args, out_dir: Path, max_docs: int | None = None):
     return cache_path, n, dict(domain_counts)
 
 
+def segment_cache(cache_path: Path, out_path: Path, segmenter: str, workers: int) -> Path:
+    """Write cache_path again with WORD_MARK between Thai words, in parallel and in the original order.
+
+    Every worker runs the segmenter one line at a time (same as BPETokenizer.encode at inference), so the result
+    does not depend on the worker count."""
+    import functools
+    import multiprocessing as mp
+    import time
+
+    def lines():
+        with cache_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    yield json.loads(line).get("text", "")
+
+    t0, n, chars = time.perf_counter(), 0, 0
+    mark = functools.partial(mark_thai_words, segmenter=segmenter)
+    with mp.get_context("spawn").Pool(workers) as pool, out_path.open("w", encoding="utf-8") as out:
+        for marked in pool.imap(mark, lines(), chunksize=32):
+            out.write(json.dumps({"text": marked}, ensure_ascii=False) + "\n")
+            n += 1
+            chars += len(marked)
+            if n % 5000 == 0:
+                dt = time.perf_counter() - t0
+                print(f"  segmented {n} docs ({chars / dt:,.0f} chars/s, {workers} workers)", flush=True)
+    print(f"  segmentation done: {n} docs in {time.perf_counter() - t0:.0f}s", flush=True)
+    return out_path
+
+
 def iter_cached_texts(cache_path: Path, max_docs: int | None = None):
     n = 0
     with cache_path.open("r", encoding="utf-8") as f:
@@ -412,6 +442,7 @@ def train_with_hf_tokenizers(
     max_docs: int | None = None,
     pretokenize_pattern: str = THAI_CODE_PRETOKENIZE_PATTERN,
     word_segmenter: str | None = None,
+    premarked: bool = False,
 ):
     """Fast BPE training via HuggingFace tokenizers (Rust). Returns (id->bytes vocab, merges, hf_tok).
 
@@ -424,7 +455,7 @@ def train_with_hf_tokenizers(
 
     texts = []
     for i, t in enumerate(text_iter, 1):
-        texts.append(mark_thai_words(t, word_segmenter))
+        texts.append(t if premarked else mark_thai_words(t, word_segmenter))
         if i % 1000 == 0:
             print(f"  collected {i} docs for vocab...", flush=True)
         if max_docs and i >= max_docs:
@@ -596,6 +627,8 @@ def main():
                     help="include <|think|>, <|/think|>, <|answer|>, <|/answer|>, <|user|>, <|assistant|> special tokens")
     ap.add_argument("--slow-python-bpe", action="store_true", help="use pure-Python BPE trainer (slow)")
     ap.add_argument("--keep-cache", action="store_true", help="keep .text_cache.jsonl after completion")
+    ap.add_argument("--seg-workers", type=int, default=os.cpu_count() or 1,
+                    help="processes for Thai word segmentation (thai_code_v3); results do not depend on it")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -606,7 +639,7 @@ def main():
     pretokenize_pattern = get_pretokenize_pattern(args.pretokenizer)
     word_segmenter = PRETOKENIZERS[args.pretokenizer][1]
     if word_segmenter:
-        import pythainlp  # fail early; the dictionary version defines the tokenization (recorded in meta.json)
+        mark_thai_words("ทดสอบ", word_segmenter)  # fail early if the segmenter is not installed
 
     total_limit = args.max_docs or 0
     build_limit = args.vocab_max_docs or (min(total_limit, 5000) if total_limit else 5000)
@@ -618,16 +651,22 @@ def main():
     try:
         use_hf = not args.slow_python_bpe
         hf_tok = None
+        text_path = cache_path  # texts the HF path reads (already word-marked when a segmenter is used)
+        if use_hf and word_segmenter:
+            print(f"segmenting Thai words with {word_segmenter} ({args.seg_workers} workers)...", flush=True)
+            text_path = segment_cache(cache_path, cache_path.with_name(cache_path.stem + "_marked.jsonl"),
+                                      word_segmenter, args.seg_workers)
         if use_hf:
             try:
                 print(f"building BPE vocab with HF tokenizers (vocab_size={args.vocab_size}, docs={min(build_limit, cached_docs)}, pretokenizer={args.pretokenizer})...", flush=True)
                 vocab, merges, hf_tok = train_with_hf_tokenizers(
-                    iter_cached_texts(cache_path),
+                    iter_cached_texts(text_path),
                     args.vocab_size,
                     list(special_tokens.values()),
                     max_docs=build_limit,
                     pretokenize_pattern=pretokenize_pattern,
                     word_segmenter=word_segmenter,
+                    premarked=text_path != cache_path,
                 )
             except Exception as e:
                 print(f"HF tokenizer training failed ({e}); falling back to slow Python BPE", flush=True)
@@ -674,7 +713,7 @@ def main():
             n = 0
             bucket = 1000
             threshold = int(args.val_ratio * bucket)
-            for text in iter_cached_texts(cache_path, max_docs=source_max):
+            for text in iter_cached_texts(text_path if hf_tok is not None else cache_path, max_docs=source_max):
                 is_val = (n % bucket) < threshold
                 if (which == "val" and is_val) or (which == "train" and not is_val):
                     yield text
@@ -684,9 +723,9 @@ def main():
 
         if hf_tok is not None:
             print("encoding val...", flush=True)
-            val_total, val_dtype = write_bin_hf(iter_split("val"), hf_tok, out_dir / "val.bin", args.val_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="val", word_segmenter=word_segmenter)
+            val_total, val_dtype = write_bin_hf(iter_split("val"), hf_tok, out_dir / "val.bin", args.val_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="val", word_segmenter=None if text_path != cache_path else word_segmenter)
             print("encoding train...", flush=True)
-            train_total, train_dtype = write_bin_hf(iter_split("train"), hf_tok, out_dir / "train.bin", args.train_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="train", word_segmenter=word_segmenter)
+            train_total, train_dtype = write_bin_hf(iter_split("train"), hf_tok, out_dir / "train.bin", args.train_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="train", word_segmenter=None if text_path != cache_path else word_segmenter)
         else:
             print("encoding val...", flush=True)
             val_total, val_dtype = write_bin(iter_split("val"), tok, out_dir / "val.bin", args.val_max_docs or None, add_eos=not args.no_eos, label="val")
@@ -696,6 +735,7 @@ def main():
         if not args.keep_cache:
             try:
                 cache_path.unlink(missing_ok=True)
+                cache_path.with_name(cache_path.stem + "_marked.jsonl").unlink(missing_ok=True)
             except Exception:
                 pass
 
@@ -711,7 +751,8 @@ def main():
         "pretokenizer": args.pretokenizer,
         "pretokenize_pattern": pretokenize_pattern,
         "word_segmenter": word_segmenter,
-        "pythainlp_version": (__import__("pythainlp").__version__ if word_segmenter else None),
+        "word_segmenter_version": word_segmenter_version(word_segmenter),
+        "word_segmenter_unit": "short" if word_segmenter == "latte" else None,
         "special_tokens": special_tokens,
         "special_token_ids": tok.special_token_ids,
         "eos_token_id": tok.eos_token_id,

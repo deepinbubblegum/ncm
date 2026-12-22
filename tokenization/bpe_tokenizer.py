@@ -1,3 +1,4 @@
+import warnings
 from tokenization.tokenizer import Tokenizer
 import regex as re
 import pickle
@@ -16,8 +17,9 @@ THAI_CODE_V2_PRETOKENIZE_PATTERN = (
     r"""'(?:[sdmt]|ll|ve|re)| ?[\u0E01-\u0E4F]+| ?(?:(?![\u0E00-\u0E7F])[\p{L}\p{M}])+| ?\p{N}{1,3}| ?[^\s\p{L}\p{M}\p{N}]+|[\r\n]+|\t+| {4}| {2}|\s+(?!\S)|\s+"""
 )
 # v3: v2 + a Latin identifier (letters, digits, `_`; never Thai) is ONE pre-token, so `word_freq`/`__init__` are not
-# split at `_`. Used together with the `newmm` word segmenter (Thai words become separate pre-tokens, so BPE merges
-# can never cross a dictionary word). Measured on identical docs: snake_case 4.22 -> 3.06 tokens/ident, fewer tokens per doc.
+# split at `_`. Used together with the LATTE word segmenter (OpenThai2.0-LATTE-WordSeg-Lite, unit "short"): Thai words
+# become separate pre-tokens, so BPE merges never cross a word. Measured on identical docs: snake_case 4.22 -> 3.05
+# tokens/ident. LATTE boundary F1 93.3 vs newmm 85.7 (model card, avg of 7 test sets).
 _NOT_THAI = r"(?![\u0E00-\u0E7F])"
 THAI_CODE_V3_PRETOKENIZE_PATTERN = THAI_CODE_V2_PRETOKENIZE_PATTERN.replace(
     r"| ?(?:(?![\u0E00-\u0E7F])[\p{L}\p{M}])+",
@@ -33,7 +35,7 @@ PRETOKENIZERS = {
     "gpt2": (None, None),  # filled below (LEGACY pattern is defined after this block)
     "thai_code": (THAI_CODE_PRETOKENIZE_PATTERN, None),
     "thai_code_v2": (THAI_CODE_V2_PRETOKENIZE_PATTERN, None),
-    "thai_code_v3": (THAI_CODE_V3_PRETOKENIZE_PATTERN, "newmm"),
+    "thai_code_v3": (THAI_CODE_V3_PRETOKENIZE_PATTERN, "latte"),
 }
 
 THAI_RUN_RE = re.compile(r"[\u0E01-\u0E4F]+")
@@ -44,9 +46,28 @@ def _thai_words(run: str, segmenter: str) -> list[str]:
     return list(_segment_cached(run, segmenter))
 
 
+_LATTE = None
+
+
+def _latte_segmenter():
+    global _LATTE
+    if _LATTE is None:
+        try:
+            from openthai_latte_wordseg_lite import Segmenter
+        except ImportError as e:
+            raise ImportError("word_segmenter='latte' needs openthai_latte_wordseg_lite==0.1.2 (wheel from "
+                              "huggingface.co/iapp/OpenThai2.0-LATTE-WordSeg-Lite)") from e
+        # one line per call, one thread: int8 batching can cut a line differently, and the tokenizer must be stable
+        _LATTE = Segmenter(unit="short", threads=1, batch_chars=0)
+    return _LATTE
+
+
 def _segment_impl(run, segmenter):
+    if segmenter == "latte":
+        words = tuple(w for w in _latte_segmenter().tokenize(run) if w)
+        return words if "".join(words) == run else (run,)
     if segmenter != "newmm":
-        raise ValueError(f"unknown word_segmenter {segmenter!r} (supported: 'newmm')")
+        raise ValueError(f"unknown word_segmenter {segmenter!r} (supported: 'newmm', 'latte')")
     try:
         from pythainlp.tokenize import word_tokenize
     except ImportError as e:  # the dictionary version decides the tokenization: pin pythainlp
@@ -81,10 +102,24 @@ def mark_thai_words(text: str, segmenter: str | None) -> str:
     return WORD_MARK.join(split_at_thai_words(text, segmenter))
 
 
+def word_segmenter_version(segmenter: str | None) -> str | None:
+    import importlib.metadata as md
+    dist = {"latte": "openthai2.0-latte-wordseg-lite", "newmm": "pythainlp"}.get(segmenter or "")
+    try:
+        return md.version(dist) if dist else None
+    except md.PackageNotFoundError:
+        return None
+
+
 def resolve_pretokenizer(meta: dict) -> dict:
     """kwargs for BPETokenizer from a meta.json dict (or config): name -> pattern + word_segmenter."""
     name = meta.get("pretokenizer", "thai_code_v2")
     pattern, seg = PRETOKENIZERS.get(name, (None, None))
+    want = meta.get("word_segmenter_version")
+    if want and word_segmenter_version(meta.get("word_segmenter", seg)) != want:
+        # a different segmenter version can cut Thai differently -> different ids than the model was trained on
+        warnings.warn(f"word segmenter version {word_segmenter_version(meta.get('word_segmenter', seg))} != {want} "
+                      "recorded in meta.json; Thai tokenization may differ from training")
     return {
         "pretokenize_pattern": meta.get("pretokenize_pattern") or pattern or LEGACY_GPT2_PRETOKENIZE_PATTERN,
         "word_segmenter": meta.get("word_segmenter", seg),
