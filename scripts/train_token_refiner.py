@@ -285,6 +285,7 @@ def evaluate_refiner_copy_pairs(
     p_all = val_pairs["prefix_ids"]
     t_all = val_pairs["target_ids"]
     m_all = val_pairs.get("prefix_pad_mask")
+    pred_idx_all = val_pairs.get("pred_idx")
     n = min(len(t_all), max_samples)
     base_ce_sum = ref_ce_sum = n_toks = copy_err_tot = copy_err_fixed = help_cnt = harm_cnt = 0
     for start in range(0, n, batch_size):
@@ -292,8 +293,12 @@ def evaluate_refiner_copy_pairs(
         x = t_all[start : start + batch_size].to(device=device, dtype=torch.long)
         pm = m_all[start : start + batch_size].to(device=device, dtype=torch.bool) if m_all is not None else (p == pad_id)
         with get_autocast(device, amp, amp_dtype):
-            z = vqvae._encode_pre_quant(x)
-            z_q, *_ = vqvae.vq(z)
+            if pred_idx_all is not None:
+                p_idx = pred_idx_all[start : start + batch_size].to(device=device, dtype=torch.long)
+                z_q = vqvae.vq.idx_to_z_q(p_idx)
+            else:
+                z = vqvae._encode_pre_quant(x)
+                z_q, *_ = vqvae.vq(z)
             dec_h = vqvae.decoder.forward_hidden(z_q)
             base_logits = vqvae.decoder.output_layer(dec_h)
             base_pred = base_logits.argmax(dim=-1)
@@ -333,6 +338,7 @@ def main():
     ap.add_argument("--tokenizer-ckpt", required=True)
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--sft-dir", default=None, help="Optional SFT dir with train_pairs.pt to mix in")
+    ap.add_argument("--gen-errors-pt", default=None, help="Cached real generator B(11)/B(10) .pt from cache_gen_refiner_data.py")
     ap.add_argument("--out-ckpt", default="outputs/token_refiner/token_refiner.pt")
     ap.add_argument("--d-model", type=int, default=256)
     ap.add_argument("--n-layer", type=int, default=2)
@@ -426,6 +432,37 @@ def main():
         if val_p_path.is_file():
             val_pairs = load_conditional_pairs(val_p_path)
 
+    gen_err_train = None
+    gen_err_val = None
+    if args.gen_errors_pt:
+        ge_path = resolve_path(root, args.gen_errors_pt)
+        ge = torch.load(ge_path, map_location="cpu", weights_only=False)
+        is_val = ge.get("is_val", torch.zeros(ge["target_ids"].size(0), dtype=torch.bool))
+        tr_m = ~is_val
+        va_m = is_val
+        if tr_m.any():
+            gen_err_train = {
+                "prefix_ids": ge["prefix_ids"][tr_m],
+                "prefix_pad_mask": ge["prefix_pad_mask"][tr_m],
+                "target_ids": ge["target_ids"][tr_m],
+                "pred_idx": ge["pred_idx"][tr_m],
+            }
+        if va_m.any():
+            gen_err_val = {
+                "prefix_ids": ge["prefix_ids"][va_m],
+                "prefix_pad_mask": ge["prefix_pad_mask"][va_m],
+                "target_ids": ge["target_ids"][va_m],
+                "pred_idx": ge["pred_idx"][va_m],
+            }
+            val_pairs = gen_err_val
+        print(
+            f"Loaded real generator error cache {ge_path}: "
+            f"train={int(tr_m.sum().item())} val={int(va_m.sum().item())} "
+            f"(stats={ge.get('stats', {})})"
+        )
+        if not args.use_prefix_copy:
+            print("WARNING: --gen-errors-pt is best used with --use-prefix-copy so the refiner sees prompts!")
+
     ce_weight = torch.ones(vocab_size, dtype=torch.float32, device=device)
     if 0 <= args.pad_id < vocab_size:
         ce_weight[args.pad_id] = float(args.pad_loss_weight)
@@ -459,6 +496,34 @@ def main():
         set_lr(optimizer, lr)
         optimizer.zero_grad(set_to_none=True)
         for _ in range(args.grad_accum):
+            if gen_err_train is not None:
+                n_ge = gen_err_train["target_ids"].size(0)
+                idx = torch.randint(0, n_ge, (args.batch_size,))
+                pfx = gen_err_train["prefix_ids"][idx].to(device=device, dtype=torch.long)
+                pfx_pm = gen_err_train["prefix_pad_mask"][idx].to(device=device, dtype=torch.bool)
+                x = gen_err_train["target_ids"][idx].to(device=device, dtype=torch.long)
+                pred_idx = gen_err_train["pred_idx"][idx].to(device=device, dtype=torch.long)
+                with torch.no_grad():
+                    z_q = vqvae.vq.idx_to_z_q(pred_idx)
+                    dec_h = vqvae.decoder.forward_hidden(z_q)
+                    base_logits = vqvae.decoder.output_layer(dec_h)
+                    prev_ids = base_logits.argmax(dim=-1)
+                with get_autocast(device, args.amp, args.amp_dtype):
+                    refined, aux = refiner(
+                        dec_h, base_logits, prev_ids, vqvae.encoder.wte, vqvae.decoder.output_layer,
+                        has_bos=False, prefix_ids=pfx, prefix_pad_mask=pfx_pm,
+                        ident_token_mask=ident_token_mask, return_aux=True,
+                    )
+                    loss = compute_refiner_copy_loss(
+                        refined, base_logits, x, aux if args.use_prefix_copy else None, ce_weight,
+                        pad_id=args.pad_id,
+                        err_ce_weight=args.err_ce_weight,
+                        keep_kl_weight=args.keep_kl_weight,
+                        copy_loss_weight=args.copy_loss_weight if args.use_prefix_copy else 0.0,
+                    ) / args.grad_accum
+                loss.backward()
+                running += float(loss.item())
+                continue
             if args.use_prefix_copy and sft_pairs is not None and bs_sft > 0:
                 idx = torch.randint(0, len(sft_targets), (bs_sft,))
                 pfx = sft_pairs["prefix_ids"][idx].to(device=device, dtype=torch.long)

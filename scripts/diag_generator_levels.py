@@ -35,7 +35,9 @@ import torch.nn.functional as F
 from omegaconf import OmegaConf
 
 from models.next_concept import NextConceptTransformer
+from models.refiner import CausalTokenRefiner, build_ascii_ident_token_mask
 from models.vqvae import VQVAE
+from scripts.eval_diag_guards import _apply_guard, _extract_entry_point
 from scripts.eval_thai_code import _load_bpe_from_dir, evaluate_pass1
 from utils.train_utils import get_device, load_checkpoint, load_yaml, set_seed, strip_orig_mod_prefix
 
@@ -326,6 +328,60 @@ def run_base_unconditional(
     return texts
 
 
+@torch.no_grad()
+def _decode_idx_with_refiner(
+    vqvae: VQVAE,
+    idx_seq: torch.Tensor,
+    pre_tok,
+    eos_id: int,
+    ctx_len: int,
+    refiner: CausalTokenRefiner,
+    pfx: torch.Tensor,
+    pm: torch.Tensor,
+    ident_token_mask: torch.Tensor | None,
+    conf_threshold: float = 0.0,
+) -> list[str]:
+    z_q = vqvae.vq.idx_to_z_q(idx_seq)
+    dec_h = vqvae.decoder.forward_hidden(z_q)
+    base_logits = vqvae.decoder.output_layer(dec_h)
+    ref_logits = refiner.refine_parallel(
+        dec_h,
+        base_logits,
+        vqvae.encoder.wte,
+        vqvae.decoder.output_layer,
+        base_tokens=base_logits.argmax(dim=-1),
+        prefix_ids=pfx,
+        prefix_pad_mask=pm,
+        ident_token_mask=ident_token_mask,
+        conf_threshold=conf_threshold,
+    )
+    tok_ids = ref_logits.argmax(dim=-1).tolist()
+    texts = []
+    for row in tok_ids:
+        if eos_id in row:
+            row = row[: row.index(eos_id)]
+        texts.append(pre_tok.decode(row, skip_special_tokens=False))
+    return texts
+
+
+def _load_refiner_ckpt(refiner_ckpt: str, pre_tok, vocab_size: int, device: torch.device):
+    raw = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
+    rcfg = raw.get("refiner_config", {})
+    refiner = CausalTokenRefiner(**rcfg).to(device).eval()
+    refiner.load_state_dict(strip_orig_mod_prefix(raw.get("model", raw)), strict=True)
+    ident_mask = build_ascii_ident_token_mask(pre_tok, vocab_size, device=device) if refiner.use_prefix_copy else None
+    print(f"loaded refiner {refiner_ckpt} (use_prefix_copy={refiner.use_prefix_copy})")
+    return refiner, ident_mask
+
+
+def _apply_guards_batch(probs: list[dict], texts: list[str]) -> list[str]:
+    out = []
+    for p, t in zip(probs, texts):
+        g_txt, _ = _apply_guard(t, prompt=str(p.get("prompt", "")), entry_point=_extract_entry_point(p))
+        out.append(g_txt)
+    return out
+
+
 def run_sft_level_ab(
     model_cfg: str,
     tok_ckpt: str,
@@ -335,6 +391,8 @@ def run_sft_level_ab(
     *,
     device: torch.device,
     timeout_s: float = 3.0,
+    refiner_ckpt: str | None = None,
+    refiner_conf_threshold: float = 0.0,
 ) -> dict:
     cfg, vqvae, model = _load_vqvae_and_gen(model_cfg, tok_ckpt, gen_ckpt, device)
     vq = vqvae.vq
@@ -370,6 +428,11 @@ def run_sft_level_ab(
         offsets.append((cur, cur + int(ll)))
         cur += int(ll)
 
+    refiner = None
+    ident_mask = None
+    if refiner_ckpt:
+        refiner, ident_mask = _load_refiner_ckpt(refiner_ckpt, pre_tok, int(vq_node.in_vocab_size), device)
+
     with torch.no_grad():
         idx_clean = vqvae.encode(tgt)
         prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv = _build_prefix_and_kv(
@@ -382,6 +445,13 @@ def run_sft_level_ab(
         clean_fail_ids = set(clean_failures.keys())
         print(f"\n=== Part 2: SFT Causal Level A/B (n={len(probs)}, levels={n_lvl}) ===")
         print(f"SANITY all_clean: syntax_ok={clean_score['syntax_ok']}/{clean_score['total']} passed={clean_score['passed']}/{clean_score['total']} (pass@1={clean_score['pass_at_1']:.4f})")
+        clean_ref_score = None
+        if refiner is not None:
+            clean_ref_texts = _decode_idx_with_refiner(
+                vqvae, idx_clean, pre_tok, eos_id, ctx_len, refiner, pfx, pm, ident_mask, refiner_conf_threshold
+            )
+            clean_ref_score, _ = _score_texts(bench_path, clean_ref_texts, timeout_s=timeout_s)
+            print(f"SANITY all_clean+refiner: syntax_ok={clean_ref_score['syntax_ok']}/{clean_ref_score['total']} passed={clean_ref_score['passed']}/{clean_ref_score['total']} (pass@1={clean_ref_score['pass_at_1']:.4f})")
 
         # Sanity check 2: Mode B k=0 MUST match model.generate(..., temperature=0.0) bit-for-bit on ALL code indices!
         gen_greedy = model.generate(None, pfx, temperature=0.0, top_k=0, top_p=1.0, use_kv_cache=True)
@@ -389,6 +459,7 @@ def run_sft_level_ab(
         mode_a = {}
         mode_b = {}
         mode_b_token_diffs = {}
+        mode_b_eval_matrix = {}
         capture_ks = {n_lvl - 2, n_lvl - 1}
         print(f"{'k':>3} | {'A syntax':>8} {'A pass':>7} | {'B syntax':>8} {'B pass':>7}")
         print("-" * 46)
@@ -444,10 +515,28 @@ def run_sft_level_ab(
                     probs, clean_ids_list, pred_ids_b, clean_texts, pred_texts_b, pre_tok, clean_fail_ids, fail_b
                 )
                 mode_b_token_diffs[str(k)] = diff_report
+                g_score, _ = _score_texts(bench_path, _apply_guards_batch(probs, pred_texts_b), timeout_s=timeout_s)
+                mat = {"raw": res_b, "guard": g_score}
+                if refiner is not None:
+                    ref_texts_b = _decode_idx_with_refiner(
+                        vqvae, idx_b, pre_tok, eos_id, ctx_len, refiner, pfx, pm, ident_mask, refiner_conf_threshold
+                    )
+                    r_score, _ = _score_texts(bench_path, ref_texts_b, timeout_s=timeout_s)
+                    rg_score, _ = _score_texts(bench_path, _apply_guards_batch(probs, ref_texts_b), timeout_s=timeout_s)
+                    mat["refiner"] = r_score
+                    mat["refiner_guard"] = rg_score
+                mode_b_eval_matrix[str(k)] = mat
 
             print(f"{k:3d} | {res_a['syntax_ok']:2d}/{res_a['total']:<5d} {res_a['passed']:2d}/{res_a['total']:<4d} | {res_b['syntax_ok']:2d}/{res_b['total']:<5d} {res_b['passed']:2d}/{res_b['total']:<4d}")
 
         for ck in sorted(capture_ks):
+            mat = mode_b_eval_matrix.get(str(ck))
+            if mat:
+                print(f"\n=== Mode B(k={ck}) 4-way Eval Matrix ===")
+                for mname in ("raw", "guard", "refiner", "refiner_guard"):
+                    if mname in mat:
+                        sc = mat[mname]
+                        print(f"  {mname:14s}: syntax={sc['syntax_ok']:2d}/{sc['total']} passed={sc['passed']:2d}/{sc['total']} (pass@1={sc['pass_at_1']:.4f})")
             rep = mode_b_token_diffs.get(str(ck))
             if not rep:
                 continue
@@ -463,9 +552,11 @@ def run_sft_level_ab(
 
     return {
         "all_clean": clean_score,
+        "all_clean_refiner": clean_ref_score,
         "b0_exact_match_generate": exact_match_b0,
         "mode_a_single_level": mode_a,
         "mode_b_rollout_from_k": mode_b,
+        "mode_b_eval_matrix": mode_b_eval_matrix,
         "mode_b_token_diffs": mode_b_token_diffs,
     }
 
@@ -481,6 +572,8 @@ def main():
     ap.add_argument("--sft-config", default=None, help="Eval/model YAML for SFT generator")
     ap.add_argument("--sft-tok-ckpt", default=None, help="Stage 1.5 tokenizer_polished.pt")
     ap.add_argument("--sft-gen-ckpt", default=None, help="Stage 3 generator_think_sft/generator.pt")
+    ap.add_argument("--refiner-ckpt", default=None, help="Optional Prompt-Copy CausalTokenRefiner checkpoint")
+    ap.add_argument("--refiner-conf-threshold", type=float, default=0.0, help="Optional confidence gate for refiner")
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--benchmark-jsonl", default="eval_data/thai_code_pass1.jsonl")
     ap.add_argument("--out-json", required=True)
@@ -504,6 +597,7 @@ def main():
         report["sft_level_ab"] = run_sft_level_ab(
             args.sft_config, args.sft_tok_ckpt, args.sft_gen_ckpt, args.data_dir, args.benchmark_jsonl,
             device=device, timeout_s=args.timeout,
+            refiner_ckpt=args.refiner_ckpt, refiner_conf_threshold=args.refiner_conf_threshold,
         )
 
     out_p = Path(args.out_json)
