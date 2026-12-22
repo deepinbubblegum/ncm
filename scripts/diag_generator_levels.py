@@ -1,0 +1,377 @@
+"""Diagnostic tool to isolate Base vs SFT failure and measure Mode A (single-level) vs Mode B (compounding) per level.
+
+Part 1 (Base unconditional):
+  - Uses generator_base/generator.pt + tokenizer/tokenizer_best.pt (NOT polished).
+  - Generates N raw unconditional samples at temperature=0.4 (no refiner, no code guards).
+
+Part 2 (SFT causal level A/B):
+  - Uses generator_think_sft_r3_2s/generator.pt + tokenizer_r3_2s/tokenizer_polished.pt.
+  - Encodes SFT-formatted targets (with <|answer|>...<|/answer|> + EOS + pad) and prompt prefix (pad mask, query_level0).
+  - Runs greedy (argmax) decoding with NO refiner and NO code guards.
+  - Sanity checks:
+      * all_clean (every level forced to ground-truth code) must match polished tokenizer recon_pass@1.
+      * Mode B k=0 must match model.generate(None, pfx, temperature=0.0) bit-for-bit on all code indices.
+  - Measures Mode A (only level k replaced by generator greedy prediction; all other levels clean)
+    and Mode B (levels < k clean; levels >= k rolled out greedily by generator) for k=0..L-1.
+  - Scores with the exact same evaluate_pass1 extractor/harness as recon_pass1_eval and writes --out-json.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import argparse
+import json
+import tempfile
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from omegaconf import OmegaConf
+
+from models.next_concept import NextConceptTransformer
+from models.vqvae import VQVAE
+from scripts.eval_thai_code import _load_bpe_from_dir, evaluate_pass1
+from utils.train_utils import get_device, load_checkpoint, load_yaml, set_seed, strip_orig_mod_prefix
+
+
+def _load_vqvae_and_gen(model_cfg_path: str, tok_ckpt: str, gen_ckpt: str, device: torch.device):
+    cfg = load_yaml(model_cfg_path)
+    # Support both training YAMLs (cfg.vqvae) and assembled eval YAMLs (cfg.tokenizer.vqvae).
+    vq_node = cfg.vqvae if "vqvae" in cfg else cfg.tokenizer.vqvae
+    vq_dict = OmegaConf.to_container(vq_node, resolve=True)
+    vqvae = VQVAE(**vq_dict).to(device).eval()
+    load_checkpoint(Path(tok_ckpt), model=vqvae, map_location=device, strict=True)
+
+    ncm_cfg = cfg.model.copy()
+    if "levels" not in ncm_cfg:
+        ncm_cfg.levels = list(vq_dict["vector_quantizer_config"]["levels"]["manual_levels"])
+    if "vocab_sizes" not in ncm_cfg:
+        ncm_cfg.vocab_sizes = list(vq_dict["vector_quantizer_config"]["vqvae_vocab_size"])
+
+    gen_raw = torch.load(gen_ckpt, map_location="cpu", weights_only=False)
+    gen_sd = strip_orig_mod_prefix(gen_raw.get("model", gen_raw))
+    model = NextConceptTransformer(ncm_cfg, vqvae_model=vqvae).to(device).eval()
+    missing, unexpected = model.load_state_dict(gen_sd, strict=False)
+    # Fail immediately on any real missing/unexpected parameter (ignore frozen VQ/RoPE buffers only).
+    missing_params = [k for k in missing if not k.startswith("vqvae_local.")]
+    unexpected_params = [k for k in unexpected if not k.startswith("vqvae_local.")]
+    if missing_params or unexpected_params:
+        raise RuntimeError(
+            f"Checkpoint/config mismatch for {gen_ckpt}: "
+            f"missing={missing_params[:10]} (total {len(missing_params)}), "
+            f"unexpected={unexpected_params[:10]} (total {len(unexpected_params)})"
+        )
+    return cfg, vqvae, model
+
+
+def _build_prefix_and_kv(model: NextConceptTransformer, vqvae: VQVAE, pfx: torch.Tensor, pad_id: int):
+    B, P = pfx.shape
+    dev = pfx.device
+    pm = pfx == int(pad_id)
+    if model.use_ctx_encoder:
+        prefix_emb = model._encode_context(pfx[:, :P])
+    else:
+        if model.raw_token_prefix:
+            enc = vqvae.encoder
+            if model.contextual_prefix and len(getattr(enc, "blocks", [])) > 0:
+                z_p = enc.forward_nopos(pfx)[:, :P, :]
+            else:
+                z_p = enc.wte(pfx)[:, :P, :]
+        else:
+            z_p = vqvae.encode_z(pfx)[:, :P, :]
+        prefix_emb = model.transformer.wte(z_p)
+    if not model.use_rope:
+        prefix_emb = prefix_emb + model.wpe(model.wp_prefix)
+    level_pos_embed = (
+        model.transformer.wle(model.lvl_1L)
+        if model.config.use_level_encoding
+        else torch.zeros(1, model.L - model.levels[0], model.config.n_embd, device=dev)
+    )
+    if not model.use_rope:
+        level_pos_embed = level_pos_embed + model.wpe(model.wp_1L)
+    pbias = torch.zeros(B, 1, 1, P, device=dev).masked_fill_(pm[:, None, None, :], float("-inf"))
+    pfx_mask = torch.zeros(1, 1, P, P, device=dev) + pbias
+    rope_p = (model.rope_cos_gen_0, model.rope_sin_gen_0) if model.use_rope else None
+    _, prefix_kv = model._kv_prefix(prefix_emb, pfx_mask, rope_p)
+    return prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv
+
+
+@torch.no_grad()
+def _predict_level_greedy(
+    model: NextConceptTransformer,
+    lvl_i: int,
+    x_in: torch.Tensor | None,
+    prefix_emb: torch.Tensor,
+    level_pos_embed: torch.Tensor,
+    pm: torch.Tensor,
+    pbias: torch.Tensor,
+    pfx_mask: torch.Tensor,
+    rope_p,
+    prefix_kv,
+    level_acum: int,
+) -> torch.Tensor:
+    B, P = prefix_emb.size(0), model.prefix_len
+    dev = prefix_emb.device
+    if lvl_i == 0:
+        if model.query_level0:
+            q0 = model.transformer.wte(model.build_l0_query_input(B, prefix_emb.dtype))
+            if not model.use_rope:
+                q0 = q0 + model.wpe(model.wp_1L[:, : model.levels[0]])
+            if model.config.use_level_encoding:
+                q0 = q0 + model.transformer.wle(model.lvl_1L[:, : model.levels[0]])
+            l0 = model.levels[0]
+            m0 = torch.zeros(1, 1, l0, P + l0, device=dev) + F.pad(pbias, (0, l0))
+            logits = model._kv_level(q0, prefix_kv, m0, rope_p, 0)
+        else:
+            h = prefix_emb
+            for blk in model.transformer.blocks:
+                h = blk(h, attn_mask=pfx_mask, rope_cos_sin=rope_p)
+            h = model.transformer.ln_f(h)
+            logits = model.lm_head_l0(model._level0_slice(h, pm))
+        return logits.argmax(dim=-1)
+
+    prev_idx = lvl_i - 1
+    if model.use_post_upsample_conv:
+        x_in = model._apply_post_upsample_conv_single(x_in, prev_idx + (1 - model._lvl_first))
+    L_cur = model.levels[lvl_i]
+    x = model.transformer.wte(x_in) + level_pos_embed[:, level_acum : level_acum + L_cur, :]
+    hi = prev_idx + (1 - model._lvl_first)
+    rope_k = (getattr(model, f"rope_cos_gen_{hi}"), getattr(model, f"rope_sin_gen_{hi}")) if model.use_rope else None
+    lvl_mask = torch.zeros(1, 1, L_cur, P + L_cur, device=dev) + F.pad(pbias, (0, L_cur))
+    logits = model._kv_level(x, prefix_kv, lvl_mask, rope_k, hi)
+    return logits.argmax(dim=-1)
+
+
+@torch.no_grad()
+def _decode_idx_to_texts(vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: int, ctx_len: int) -> list[str]:
+    vq = vqvae.vq
+    B = idx_seq.size(0)
+    z_hat = torch.zeros(B, ctx_len, vqvae.embed_dim, device=idx_seq.device)
+    off = 0
+    for lvl_i, ll in enumerate(vq.levels):
+        end = off + int(ll)
+        z_hat, _ = vq.get_next_autoregressive_input(lvl_i, z_hat, vq.embeddings[lvl_i](idx_seq[:, off:end]))
+        off = end
+    logits = vqvae.decoder(z_hat)
+    tok_ids = logits.argmax(dim=-1).tolist()
+    texts = []
+    for row in tok_ids:
+        if eos_id in row:
+            row = row[: row.index(eos_id)]
+        texts.append(pre_tok.decode(row, skip_special_tokens=False))
+    return texts
+
+
+def _score_texts(bench_path: Path, texts: list[str], timeout_s: float = 3.0) -> dict:
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+        for i, txt in enumerate(texts):
+            tf.write(json.dumps({"dataset_index": i, "output": txt}, ensure_ascii=False) + "\n")
+        tmp_path = Path(tf.name)
+    try:
+        res = evaluate_pass1(bench_path, tmp_path, timeout_s=timeout_s)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return {
+        "total": res["total"],
+        "syntax_ok": res["syntax_ok"],
+        "passed": res["passed"],
+        "pass_at_1": res["pass_at_1"],
+    }
+
+
+def run_base_unconditional(
+    model_cfg: str,
+    tok_ckpt: str,
+    gen_ckpt: str,
+    data_dir: str,
+    *,
+    level0_unigram: str | None = None,
+    num_samples: int = 5,
+    temperature: float = 0.4,
+    device: torch.device,
+) -> list[str]:
+    cfg, vqvae, model = _load_vqvae_and_gen(model_cfg, tok_ckpt, gen_ckpt, device)
+    vq_node = cfg.vqvae if "vqvae" in cfg else cfg.tokenizer.vqvae
+    pre_tok = _load_bpe_from_dir(Path(data_dir), int(vq_node.in_vocab_size))
+    eos_id = int(getattr(pre_tok, "eos_token_id", 0) or 0)
+    pfx = torch.full((num_samples, int(model.prefix_len)), eos_id, dtype=torch.long, device=device)
+    l0_idx = None
+    if not model.query_level0 and not model.predict_level0:
+        l0_len = int(model.levels[0])
+        l0_vocab = int(vqvae.vq.vqvae_vocab_sizes[0])
+        if level0_unigram and Path(level0_unigram).is_file():
+            u = torch.load(level0_unigram, map_location=device, weights_only=False)
+            probs = (u.get("level0_unigram", u) if isinstance(u, dict) else u).float().clamp_min(1e-12)
+            probs = probs / probs.sum()
+            l0_idx = torch.multinomial(probs.expand(num_samples, -1) if probs.dim() == 1 else probs, num_samples=l0_len, replacement=True)
+            print(f"sampled base level-0 from {level0_unigram} (shape={tuple(l0_idx.shape)})")
+        else:
+            l0_idx = torch.randint(0, l0_vocab, (num_samples, l0_len), device=device)
+            print("warning: no --base-level0-unigram provided; sampling base level-0 uniformly")
+    with torch.no_grad():
+        idx_out = model.generate(l0_idx, pfx, temperature=float(temperature), top_k=40, top_p=0.9, soft_decisions=False)
+    texts = _decode_idx_to_texts(vqvae, idx_out, pre_tok, eos_id, int(vq_node.context_length))
+    print(f"\n=== Part 1: Base Unconditional Samples (temp={temperature}, n={num_samples}, prefix_len={model.prefix_len}, query_l0={model.query_level0}) ===")
+    for i, t in enumerate(texts):
+        print(f"--- Base Sample {i+1} ---\n{t[:600]}\n")
+    return texts
+
+
+def run_sft_level_ab(
+    model_cfg: str,
+    tok_ckpt: str,
+    gen_ckpt: str,
+    data_dir: str,
+    bench_jsonl: str,
+    *,
+    device: torch.device,
+    timeout_s: float = 3.0,
+) -> dict:
+    cfg, vqvae, model = _load_vqvae_and_gen(model_cfg, tok_ckpt, gen_ckpt, device)
+    vq = vqvae.vq
+    vq_node = cfg.vqvae if "vqvae" in cfg else cfg.tokenizer.vqvae
+    ctx_len = int(vq_node.context_length)
+    prefix_len = int(model.prefix_len)
+    pre_tok = _load_bpe_from_dir(Path(data_dir), int(vq_node.in_vocab_size))
+    st = getattr(pre_tok, "special_tokens", {}) or {}
+    eos_id = int(getattr(pre_tok, "eos_token_id", 0) or 0)
+    pad_id = int(getattr(pre_tok, "pad_token_id", 1) or 1)
+    u_tok, a_tok = st.get("user_token", ""), st.get("assistant_token", "")
+    ans_s, ans_e = st.get("answer_start", "<|answer|>"), st.get("answer_end", "<|/answer|>")
+
+    bench_path = Path(bench_jsonl)
+    probs = [json.loads(ln) for ln in bench_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    pfx_rows, tgt_rows = [], []
+    for p in probs:
+        p_ids = pre_tok.encode(f"{u_tok}{p['prompt']}{a_tok}")[:prefix_len]
+        p_ids = p_ids + [pad_id] * (prefix_len - len(p_ids))
+        # Match SFT target formatting: <|answer|>\n<code>\n<|/answer|> + EOS + pad.
+        ref_code = p.get("reference") or p.get("canonical_solution") or ""
+        t_ids = pre_tok.encode(f"{ans_s}\n{ref_code}\n{ans_e}")[: ctx_len - 1] + [eos_id]
+        t_ids = t_ids + [pad_id] * (ctx_len - len(t_ids))
+        pfx_rows.append(p_ids)
+        tgt_rows.append(t_ids)
+    pfx = torch.tensor(pfx_rows, dtype=torch.long, device=device)
+    tgt = torch.tensor(tgt_rows, dtype=torch.long, device=device)
+
+    n_lvl = len(vq.levels)
+    offsets = []
+    cur = 0
+    for ll in vq.levels:
+        offsets.append((cur, cur + int(ll)))
+        cur += int(ll)
+
+    with torch.no_grad():
+        idx_clean = vqvae.encode(tgt)
+        prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv = _build_prefix_and_kv(
+            model, vqvae, pfx, pad_id
+        )
+
+        # Sanity check 1: all-clean codes MUST match polished tokenizer recon_pass@1.
+        clean_texts = _decode_idx_to_texts(vqvae, idx_clean, pre_tok, eos_id, ctx_len)
+        clean_score = _score_texts(bench_path, clean_texts, timeout_s=timeout_s)
+        print(f"\n=== Part 2: SFT Causal Level A/B (n={len(probs)}, levels={n_lvl}) ===")
+        print(f"SANITY all_clean: syntax_ok={clean_score['syntax_ok']}/{clean_score['total']} passed={clean_score['passed']}/{clean_score['total']} (pass@1={clean_score['pass_at_1']:.4f})")
+
+        # Sanity check 2: Mode B k=0 MUST match model.generate(..., temperature=0.0) bit-for-bit on ALL code indices!
+        gen_greedy = model.generate(None, pfx, temperature=0.0, top_k=0, top_p=1.0, use_kv_cache=True)
+        exact_match_b0 = None
+        mode_a = {}
+        mode_b = {}
+        print(f"{'k':>3} | {'A syntax':>8} {'A pass':>7} | {'B syntax':>8} {'B pass':>7}")
+        print("-" * 46)
+        for k in range(n_lvl):
+            # Mode A: ONLY level k predicted greedily (given clean < k); all other levels clean.
+            z_hat_a = torch.zeros(pfx.size(0), ctx_len, vqvae.embed_dim, device=device)
+            lvl_acum = int(model.levels[0]) if model.query_level0 else 0
+            x_in = None
+            for i in range(k):
+                c_i = idx_clean[:, offsets[i][0] : offsets[i][1]]
+                z_hat_a, x_in = vq.get_next_autoregressive_input(i, z_hat_a, vq.embeddings[i](c_i))
+                if i > 0:
+                    lvl_acum += int(model.levels[i])
+            pred_k = _predict_level_greedy(
+                model, k, x_in, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum
+            )
+            idx_a = idx_clean.clone()
+            idx_a[:, offsets[k][0] : offsets[k][1]] = pred_k
+            res_a = _score_texts(bench_path, _decode_idx_to_texts(vqvae, idx_a, pre_tok, eos_id, ctx_len), timeout_s=timeout_s)
+            mode_a[str(k)] = res_a
+
+            # Mode B: clean < k, then greedy rollout for levels >= k (k=0 is full free greedy gen).
+            idx_b = idx_clean.clone()
+            z_hat_b = torch.zeros(pfx.size(0), ctx_len, vqvae.embed_dim, device=device)
+            lvl_acum_b = int(model.levels[0]) if model.query_level0 else 0
+            x_in_b = None
+            for i in range(n_lvl):
+                if i < k:
+                    cur_c = idx_clean[:, offsets[i][0] : offsets[i][1]]
+                else:
+                    cur_c = _predict_level_greedy(
+                        model, i, x_in_b, prefix_emb, level_pos_embed, pm, pbias, pfx_mask, rope_p, prefix_kv, lvl_acum_b
+                    )
+                    idx_b[:, offsets[i][0] : offsets[i][1]] = cur_c
+                z_hat_b, x_in_b = vq.get_next_autoregressive_input(i, z_hat_b, vq.embeddings[i](cur_c))
+                if i > 0:
+                    lvl_acum_b += int(model.levels[i])
+            if k == 0:
+                exact_match_b0 = float((idx_b == gen_greedy).float().mean().item())
+                print(f"SANITY B(k=0) vs model.generate(temp=0) exact code match: {exact_match_b0:.4f}")
+                if exact_match_b0 < 1.0:
+                    print(f"WARNING: B(k=0) != model.generate(temp=0) on {(idx_b != gen_greedy).sum().item()}/{idx_b.numel()} positions!")
+            res_b = _score_texts(bench_path, _decode_idx_to_texts(vqvae, idx_b, pre_tok, eos_id, ctx_len), timeout_s=timeout_s)
+            mode_b[str(k)] = res_b
+
+            print(f"{k:3d} | {res_a['syntax_ok']:2d}/{res_a['total']:<5d} {res_a['passed']:2d}/{res_a['total']:<4d} | {res_b['syntax_ok']:2d}/{res_b['total']:<5d} {res_b['passed']:2d}/{res_b['total']:<4d}")
+
+    return {"all_clean": clean_score, "b0_exact_match_generate": exact_match_b0, "mode_a_single_level": mode_a, "mode_b_rollout_from_k": mode_b}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-config", default=None, help="Eval/model YAML for base generator")
+    ap.add_argument("--base-tok-ckpt", default=None, help="Stage 1 tokenizer_best.pt (NOT polished)")
+    ap.add_argument("--base-gen-ckpt", default=None, help="Stage 2 generator_base/generator.pt")
+    ap.add_argument("--base-level0-unigram", default=None, help="Optional level0_unigram.pt for unconditional base sampling")
+    ap.add_argument("--base-samples", type=int, default=5)
+    ap.add_argument("--base-temp", type=float, default=0.4)
+    ap.add_argument("--sft-config", default=None, help="Eval/model YAML for SFT generator")
+    ap.add_argument("--sft-tok-ckpt", default=None, help="Stage 1.5 tokenizer_polished.pt")
+    ap.add_argument("--sft-gen-ckpt", default=None, help="Stage 3 generator_think_sft/generator.pt")
+    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--benchmark-jsonl", default="eval_data/thai_code_pass1.jsonl")
+    ap.add_argument("--out-json", required=True)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--device", default=None)
+    ap.add_argument("--timeout", type=float, default=3.0)
+    args = ap.parse_args()
+
+    set_seed(args.seed)
+    device = get_device(args.device)
+    report: dict = {"device": str(device)}
+
+    if args.base_config and args.base_tok_ckpt and args.base_gen_ckpt:
+        report["base_unconditional"] = run_base_unconditional(
+            args.base_config, args.base_tok_ckpt, args.base_gen_ckpt, args.data_dir,
+            level0_unigram=args.base_level0_unigram,
+            num_samples=args.base_samples, temperature=args.base_temp, device=device,
+        )
+
+    if args.sft_config and args.sft_tok_ckpt and args.sft_gen_ckpt:
+        report["sft_level_ab"] = run_sft_level_ab(
+            args.sft_config, args.sft_tok_ckpt, args.sft_gen_ckpt, args.data_dir, args.benchmark_jsonl,
+            device=device, timeout_s=args.timeout,
+        )
+
+    out_p = Path(args.out_json)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\nsaved diagnostic report -> {out_p}")
+
+
+if __name__ == "__main__":
+    main()
