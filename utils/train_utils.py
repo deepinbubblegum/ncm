@@ -495,18 +495,43 @@ def is_xla(device) -> bool:
     return getattr(device, "type", str(device)) == "xla"
 
 
+def _tpu_available() -> bool:
+    """True only on a real TPU runtime (Colab TPU v5e-1 / v6e-1): torch_xla present AND TPU hints in the environment.
+    A torch_xla install on a GPU/CPU box must not be mistaken for a TPU (it would give an XLA:CPU device)."""
+    import importlib.util
+    import os
+    if importlib.util.find_spec("torch_xla") is None:
+        return False
+    hints = ("COLAB_TPU_ADDR", "TPU_NAME", "TPU_ACCELERATOR_TYPE", "TPU_WORKER_ID", "KAGGLE_TPU")
+    if os.environ.get("PJRT_DEVICE", "").upper() == "TPU" or any(os.environ.get(h) for h in hints) \
+            or os.path.exists("/dev/accel0") or os.path.exists("/dev/vfio/0"):
+        os.environ.setdefault("PJRT_DEVICE", "TPU")
+        try:
+            import torch_xla.runtime as xr
+            return str(xr.device_type()).upper() == "TPU"
+        except Exception:
+            return False
+    return False
+
+
 def get_device(requested: str | None = None):
-    """`requested` may be 'tpu'/'xla' (opt-in, needs torch_xla: Colab TPU v5e-1 / v6e-1), or any torch device string."""
+    """Auto order: CUDA > TPU (torch_xla) > MPS > CPU. Override with `requested` or env NCM_DEVICE
+    ('cuda', 'cpu', 'mps', 'tpu'/'xla', ...)."""
+    import os
+    requested = requested or os.environ.get("NCM_DEVICE") or None
     if requested and str(requested).lower() in ("tpu", "xla"):
         try:
             import torch_xla.core.xla_model as xm
         except ImportError as e:
-            raise RuntimeError("--device tpu needs torch_xla (Colab TPU runtime: pip install torch_xla)") from e
+            raise RuntimeError("device 'tpu' needs torch_xla (Colab TPU runtime)") from e
         return xm.xla_device()
     if requested:
         return torch.device(requested)
     if torch.cuda.is_available():
         return torch.device("cuda")
+    if _tpu_available():
+        import torch_xla.core.xla_model as xm
+        return xm.xla_device()
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")

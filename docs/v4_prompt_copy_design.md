@@ -61,7 +61,7 @@ Report guard numbers too, but decide on raw.
 - Free generation B(0): untouched by this change.
 
 ## Running it (Colab; GPU or TPU v5e-1 / v6e-1)
-Device: `--device tpu` (opt-in, needs `torch_xla`; single chip, single process, bf16 autocast). Without it: CUDA > MPS > CPU as before.
+Device is auto-detected (`utils.train_utils.get_device`): CUDA > TPU (only when `torch_xla` is installed AND the TPU runtime is present; single chip, single process, bf16 autocast) > MPS > CPU. Force one with `--device cpu|cuda|tpu` or env `NCM_DEVICE`. Side effect: on a Colab TPU runtime any script using `get_device` now picks the TPU instead of CPU.
 TPU support lives in `utils/train_utils.py` (`get_device`, `get_autocast`, `xla_sync`) and the two v4 scripts only. The rest of the
 repo (train_generator, polish, eval, kernels) is NOT ported. torch_xla was not installed where this was written, so the TPU path is untested.
 
@@ -69,7 +69,7 @@ repo (train_generator, polish, eval, kernels) is NOT ported. torch_xla was not i
    `python scripts/cache_generator_codes.py --sft-config $OUT/assembled_thai_think_r3_2s/model.yaml --tok-ckpt $OUT/tokenizer_denoised/tokenizer_denoised.pt --gen-ckpt $OUT/generator_think_sft_r3_2s/generator_best.pt --pairs data/thai_think_sft_512_r3_2s_v3/{train,val}_pairs.pt --out $OUT/cache/{train,val}_codes.pt`
 2. Smoke: add `--dry-run` to step 3 (one forward+backward, no update).
 3. Train PCD and the control (same command, `--no-prompt` for the control):
-   `python scripts/train_prompt_decoder.py --device tpu --model-config ... --tok-ckpt ... --train-pairs ... --train-codes $OUT/cache/train_codes.pt --val-pairs ... --val-codes $OUT/cache/val_codes.pt --out-dir $OUT/pcd_run1 [--no-prompt]`
+   `python scripts/train_prompt_decoder.py --model-config ... --tok-ckpt ... --train-pairs ... --train-codes $OUT/cache/train_codes.pt --val-pairs ... --val-codes $OUT/cache/val_codes.pt --out-dir $OUT/pcd_run1 [--no-prompt]`
    Default 3000 steps, batch 8 x accum 2, lr 3e-4, ~10.4M params, ~2.8 GB peak on GPU.
 4. Selection is on val fine-level CE only (`prompt_head_best.pt`). Humaneval is evaluated afterwards (diag `--prefix-decoder` path: not written yet).
 

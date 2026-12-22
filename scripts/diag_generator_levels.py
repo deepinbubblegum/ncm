@@ -182,7 +182,8 @@ def _predict_level_greedy(
 
 @torch.no_grad()
 def _decode_idx_to_tok_ids_and_texts(
-    vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: int, ctx_len: int
+    vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: int, ctx_len: int,
+    prefix_head=None, pfx: torch.Tensor | None = None, pad_id: int = 1,
 ) -> tuple[list[list[int]], list[str]]:
     vq = vqvae.vq
     B = idx_seq.size(0)
@@ -192,7 +193,13 @@ def _decode_idx_to_tok_ids_and_texts(
         end = off + int(ll)
         z_hat, _ = vq.get_next_autoregressive_input(lvl_i, z_hat, vq.embeddings[lvl_i](idx_seq[:, off:end]))
         off = end
-    logits = vqvae.decoder(z_hat)
+    if prefix_head is None:
+        logits = vqvae.decoder(z_hat)
+    else:  # v4: prompt-conditioned decoder head (models/prompt_copy.py); head.use_prompt=False is the control
+        dec_h = vqvae.decoder.forward_hidden(z_hat)
+        base = vqvae.decoder.output_layer(dec_h)
+        logits = prefix_head(dec_h, base, vqvae.decoder.output_layer, vqvae.encoder.wte, pfx, pfx == int(pad_id),
+                             use_prompt=prefix_head.use_prompt)
     tok_ids = logits.argmax(dim=-1).tolist()
     trimmed_ids, texts = [], []
     for row in tok_ids:
@@ -449,6 +456,7 @@ def run_sft_level_ab(
     ks: list[int] | None = None,
     save_ids: bool = False,
     strip_docstring: bool = False,
+    prefix_head_ckpt: str | None = None,
 ) -> dict:
     cfg, vqvae, model = _load_vqvae_and_gen(model_cfg, tok_ckpt, gen_ckpt, device)
     vq = vqvae.vq
@@ -510,6 +518,15 @@ def run_sft_level_ab(
     if refiner_ckpt:
         refiner, ident_mask = _load_refiner_ckpt(refiner_ckpt, pre_tok, int(vq_node.in_vocab_size), device)
 
+    prefix_head = None
+    if prefix_head_ckpt:
+        from models.prompt_copy import PromptCopyHead
+        hck = torch.load(prefix_head_ckpt, map_location="cpu", weights_only=False)
+        prefix_head = PromptCopyHead(dim=int(hck["dim"]), n_head=8, n_layer=2, prompt_len=prefix_len).to(device).eval()
+        prefix_head.load_state_dict(hck["head"], strict=True)  # strict: a changed head definition must fail loudly
+        prefix_head.use_prompt = bool(hck.get("use_prompt", True))
+        print(f"prefix head: {prefix_head_ckpt} (step {hck.get('step')}, use_prompt={prefix_head.use_prompt})")
+
     def _chunk_encode(t_cpu):
         chunks = []
         for s in range(0, n_probs, bs):
@@ -519,7 +536,10 @@ def run_sft_level_ab(
     def _chunk_decode_tok_ids_texts(idx_cpu):
         all_ids, all_txts = [], []
         for s in range(0, n_probs, bs):
-            ids_c, txts_c = _decode_idx_to_tok_ids_and_texts(vqvae, idx_cpu[s : s + bs].to(device), pre_tok, eos_id, ctx_len)
+            ids_c, txts_c = _decode_idx_to_tok_ids_and_texts(
+                vqvae, idx_cpu[s : s + bs].to(device), pre_tok, eos_id, ctx_len,
+                prefix_head=prefix_head, pfx=pfx_all[s : s + bs].to(device), pad_id=pad_id,
+            )
             all_ids.extend(ids_c)
             all_txts.extend(txts_c)
         return all_ids, all_txts
@@ -727,12 +747,13 @@ def main():
     ap.add_argument("--timeout", type=float, default=3.0)
     ap.add_argument("--ks", default=None, help="Comma-separated k values to run (default: all levels)")
     ap.add_argument("--save-ids", action="store_true", help="Store clean/pred BPE ids of the captured B(k) for offline analysis")
+    ap.add_argument("--prefix-head", default=None, help="prompt_head_best.pt from train_prompt_decoder.py: decode with the prompt-conditioned head (v4)")
     ap.add_argument("--strip-docstring", action="store_true", help="Remove the entry function's docstring from the target")
     args = ap.parse_args()
 
     set_seed(args.seed)
     device = get_device(args.device)
-    report: dict = {"device": str(device)}
+    report: dict = {"device": str(device), "prefix_head": args.prefix_head}
 
     if args.base_config and args.base_tok_ckpt and args.base_gen_ckpt:
         report["base_unconditional"] = run_base_unconditional(
@@ -749,6 +770,7 @@ def main():
             unmask_steps=args.unmask_steps, batch_size=args.batch_size,
             ks=[int(x) for x in args.ks.split(",")] if args.ks else None,
             save_ids=args.save_ids, strip_docstring=args.strip_docstring,
+            prefix_head_ckpt=args.prefix_head,
         )
 
     out_p = Path(args.out_json)
