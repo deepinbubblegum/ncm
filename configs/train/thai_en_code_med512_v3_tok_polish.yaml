@@ -56,22 +56,23 @@ train:
   seed: 1337
   batch_size: 16
   grad_accum: 4
-  max_steps: 800
-  lr: 5.0e-5
-  min_lr: 5.0e-6
-  warmup_steps: 50
+  max_steps: 600
+  lr: 1.0e-5
+  min_lr: 1.0e-6
+  warmup_steps: 30
   weight_decay: 0.01
   grad_clip: 1.0
   sft_mix_ratio: 0.25
-  special_tag_loss_weight: 6.0
-  think_start_loss_weight: 24.0
-  think_end_loss_weight: 16.0
+  special_tag_loss_weight: 4.0
+  think_start_loss_weight: 12.0
+  think_end_loss_weight: 8.0
   pad_loss_weight: 0.05
   freeze_vq: true
+  freeze_encoder: true
   val_eval_batches: 4
   val_eval_batch_size: 8
-  max_val_ce_drift: 0.05
+  max_val_ce_drift: 0.015
   amp: true
   amp_dtype: bf16
   log_every: 50
-  eval_every: 100
+  eval_every: 50

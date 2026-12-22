@@ -224,6 +224,7 @@ def main():
     ap.add_argument("--out-ckpt", default=None, help="Override output checkpoint path")
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--freeze-vq", action="store_true", help="Freeze VQ codebook & EMA buffers (keeps Stage 2 generator aligned and prevents val_ce drift)")
+    ap.add_argument("--freeze-encoder", action="store_true", help="Also freeze encoder so vq loss stays locked and decoder learns special tags without hurting code recon")
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
 
@@ -256,6 +257,12 @@ def main():
             p.requires_grad = False
         model.vq.eval()
         print("Stage 1.5 VQ-VAE polish: freeze_vq=True (VQ codebook & EMA buffers frozen for Stage 2 alignment)")
+    freeze_encoder = bool(args.freeze_encoder or cfg.train.get("freeze_encoder", False))
+    if freeze_encoder:
+        for p in model.encoder.parameters():
+            p.requires_grad = False
+        model.encoder.eval()
+        print("Stage 1.5 VQ-VAE polish: freeze_encoder=True (encoder frozen; vq stays locked to Stage 2 codebook)")
 
     train_bin = load_bin(data_dir / cfg.data.train_bin, str(cfg.data.dtype), device=device)
     val_bin_name = cfg.data.get("val_bin", "val.bin")
