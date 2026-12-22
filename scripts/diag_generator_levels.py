@@ -25,6 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
 import json
+import keyword
+import re
 import tempfile
 from pathlib import Path
 
@@ -173,7 +175,9 @@ def _predict_level_greedy(
 
 
 @torch.no_grad()
-def _decode_idx_to_texts(vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: int, ctx_len: int) -> list[str]:
+def _decode_idx_to_tok_ids_and_texts(
+    vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: int, ctx_len: int
+) -> tuple[list[list[int]], list[str]]:
     vq = vqvae.vq
     B = idx_seq.size(0)
     z_hat = torch.zeros(B, ctx_len, vqvae.embed_dim, device=idx_seq.device)
@@ -184,15 +188,89 @@ def _decode_idx_to_texts(vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: i
         off = end
     logits = vqvae.decoder(z_hat)
     tok_ids = logits.argmax(dim=-1).tolist()
-    texts = []
+    trimmed_ids, texts = [], []
     for row in tok_ids:
         if eos_id in row:
             row = row[: row.index(eos_id)]
+        trimmed_ids.append(row)
         texts.append(pre_tok.decode(row, skip_special_tokens=False))
+    return trimmed_ids, texts
+
+
+def _decode_idx_to_texts(vqvae: VQVAE, idx_seq: torch.Tensor, pre_tok, eos_id: int, ctx_len: int) -> list[str]:
+    _, texts = _decode_idx_to_tok_ids_and_texts(vqvae, idx_seq, pre_tok, eos_id, ctx_len)
     return texts
 
 
-def _score_texts(bench_path: Path, texts: list[str], timeout_s: float = 3.0) -> dict:
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SYNTAX_CHARS = set("()[]{}:,.;=+-*/%<>!&|^~@#\\'\n\r\t ")
+
+
+def _token_bucket(tok_str: str, prompt_idents: set[str]) -> str:
+    stripped = tok_str.strip()
+    if not stripped:
+        return "syntax_punct_indent"
+    if all(ch in _SYNTAX_CHARS for ch in tok_str):
+        return "syntax_punct_indent"
+    if _IDENT_RE.fullmatch(stripped) and not keyword.iskeyword(stripped):
+        return "prompt_ident" if stripped in prompt_idents else "other_ident"
+    return "other"
+
+
+def _analyze_token_diffs(
+    probs: list[dict],
+    clean_ids_list: list[list[int]],
+    pred_ids_list: list[list[int]],
+    clean_texts: list[str],
+    pred_texts: list[str],
+    pre_tok,
+    clean_failures: set[str],
+    pred_failures: dict[str, str],
+) -> dict:
+    totals = {"prompt_ident": 0, "other_ident": 0, "syntax_punct_indent": 0, "other": 0, "len_eos": 0}
+    regressed_totals = {"prompt_ident": 0, "other_ident": 0, "syntax_punct_indent": 0, "other": 0, "len_eos": 0}
+    items = []
+    for i, p in enumerate(probs):
+        pid = str(p.get("id", i))
+        prompt_text = str(p.get("prompt", ""))
+        prompt_idents = set(_IDENT_RE.findall(prompt_text))
+        c_ids = clean_ids_list[i]
+        p_ids = pred_ids_list[i]
+        n_min = min(len(c_ids), len(p_ids))
+        diffs = []
+        counts = {"prompt_ident": 0, "other_ident": 0, "syntax_punct_indent": 0, "other": 0, "len_eos": 0}
+        for pos in range(n_min):
+            if c_ids[pos] != p_ids[pos]:
+                c_tok = pre_tok.decode([c_ids[pos]], skip_special_tokens=False)
+                p_tok = pre_tok.decode([p_ids[pos]], skip_special_tokens=False)
+                cat = _token_bucket(c_tok, prompt_idents)
+                counts[cat] += 1
+                totals[cat] += 1
+                if pid not in clean_failures and pid in pred_failures:
+                    regressed_totals[cat] += 1
+                if len(diffs) < 25:
+                    diffs.append({"pos": pos, "cat": cat, "clean": c_tok, "pred": p_tok})
+        if len(c_ids) != len(p_ids):
+            extra = abs(len(c_ids) - len(p_ids))
+            counts["len_eos"] += extra
+            totals["len_eos"] += extra
+            if pid not in clean_failures and pid in pred_failures:
+                regressed_totals["len_eos"] += extra
+        items.append({
+            "id": pid,
+            "clean_passed": pid not in clean_failures,
+            "pred_passed": pid not in pred_failures,
+            "pred_reason": pred_failures.get(pid, "ok"),
+            "n_diff_tokens": sum(counts.values()),
+            "counts": counts,
+            "diffs_sample": diffs,
+            "clean_text": clean_texts[i],
+            "pred_text": pred_texts[i],
+        })
+    return {"totals_all_20": totals, "totals_regressed_only": regressed_totals, "items": items}
+
+
+def _score_texts(bench_path: Path, texts: list[str], timeout_s: float = 3.0) -> tuple[dict, dict[str, str]]:
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
         for i, txt in enumerate(texts):
             tf.write(json.dumps({"dataset_index": i, "output": txt}, ensure_ascii=False) + "\n")
@@ -201,12 +279,13 @@ def _score_texts(bench_path: Path, texts: list[str], timeout_s: float = 3.0) -> 
         res = evaluate_pass1(bench_path, tmp_path, timeout_s=timeout_s)
     finally:
         tmp_path.unlink(missing_ok=True)
+    failures = {str(f["id"]): str(f.get("reason", "fail")) for f in res.get("failures", [])}
     return {
         "total": res["total"],
         "syntax_ok": res["syntax_ok"],
         "passed": res["passed"],
         "pass_at_1": res["pass_at_1"],
-    }
+    }, failures
 
 
 def run_base_unconditional(
@@ -298,8 +377,9 @@ def run_sft_level_ab(
         )
 
         # Sanity check 1: all-clean codes MUST match polished tokenizer recon_pass@1.
-        clean_texts = _decode_idx_to_texts(vqvae, idx_clean, pre_tok, eos_id, ctx_len)
-        clean_score = _score_texts(bench_path, clean_texts, timeout_s=timeout_s)
+        clean_ids_list, clean_texts = _decode_idx_to_tok_ids_and_texts(vqvae, idx_clean, pre_tok, eos_id, ctx_len)
+        clean_score, clean_failures = _score_texts(bench_path, clean_texts, timeout_s=timeout_s)
+        clean_fail_ids = set(clean_failures.keys())
         print(f"\n=== Part 2: SFT Causal Level A/B (n={len(probs)}, levels={n_lvl}) ===")
         print(f"SANITY all_clean: syntax_ok={clean_score['syntax_ok']}/{clean_score['total']} passed={clean_score['passed']}/{clean_score['total']} (pass@1={clean_score['pass_at_1']:.4f})")
 
@@ -308,6 +388,8 @@ def run_sft_level_ab(
         exact_match_b0 = None
         mode_a = {}
         mode_b = {}
+        mode_b_token_diffs = {}
+        capture_ks = {n_lvl - 2, n_lvl - 1}
         print(f"{'k':>3} | {'A syntax':>8} {'A pass':>7} | {'B syntax':>8} {'B pass':>7}")
         print("-" * 46)
         for k in range(n_lvl):
@@ -325,7 +407,7 @@ def run_sft_level_ab(
             )
             idx_a = idx_clean.clone()
             idx_a[:, offsets[k][0] : offsets[k][1]] = pred_k
-            res_a = _score_texts(bench_path, _decode_idx_to_texts(vqvae, idx_a, pre_tok, eos_id, ctx_len), timeout_s=timeout_s)
+            res_a, _ = _score_texts(bench_path, _decode_idx_to_texts(vqvae, idx_a, pre_tok, eos_id, ctx_len), timeout_s=timeout_s)
             mode_a[str(k)] = res_a
 
             # Mode B: clean < k, then greedy rollout for levels >= k (k=0 is full free greedy gen).
@@ -354,12 +436,38 @@ def run_sft_level_ab(
                         for li, (s, e) in enumerate(offsets)
                     ]
                     print("  per-level match: " + " ".join(per_lvl))
-            res_b = _score_texts(bench_path, _decode_idx_to_texts(vqvae, idx_b, pre_tok, eos_id, ctx_len), timeout_s=timeout_s)
+            pred_ids_b, pred_texts_b = _decode_idx_to_tok_ids_and_texts(vqvae, idx_b, pre_tok, eos_id, ctx_len)
+            res_b, fail_b = _score_texts(bench_path, pred_texts_b, timeout_s=timeout_s)
             mode_b[str(k)] = res_b
+            if k in capture_ks:
+                diff_report = _analyze_token_diffs(
+                    probs, clean_ids_list, pred_ids_b, clean_texts, pred_texts_b, pre_tok, clean_fail_ids, fail_b
+                )
+                mode_b_token_diffs[str(k)] = diff_report
 
             print(f"{k:3d} | {res_a['syntax_ok']:2d}/{res_a['total']:<5d} {res_a['passed']:2d}/{res_a['total']:<4d} | {res_b['syntax_ok']:2d}/{res_b['total']:<5d} {res_b['passed']:2d}/{res_b['total']:<4d}")
 
-    return {"all_clean": clean_score, "b0_exact_match_generate": exact_match_b0, "mode_a_single_level": mode_a, "mode_b_rollout_from_k": mode_b}
+        for ck in sorted(capture_ks):
+            rep = mode_b_token_diffs.get(str(ck))
+            if not rep:
+                continue
+            print(f"\n=== Token Diff Breakdown vs all_clean: Mode B(k={ck}) ===")
+            print(f"  all 20 probs:    {rep['totals_all_20']}")
+            print(f"  regressed only:  {rep['totals_regressed_only']}")
+            for it in rep["items"]:
+                if it["clean_passed"] and not it["pred_passed"]:
+                    sample_str = ", ".join(
+                        f"{d['cat']}({d['clean']!r}->{d['pred']!r})" for d in it["diffs_sample"][:8]
+                    )
+                    print(f"  REGRESSED {it['id']} ({it['n_diff_tokens']} diffs) | {it['pred_reason']} | {sample_str}")
+
+    return {
+        "all_clean": clean_score,
+        "b0_exact_match_generate": exact_match_b0,
+        "mode_a_single_level": mode_a,
+        "mode_b_rollout_from_k": mode_b,
+        "mode_b_token_diffs": mode_b_token_diffs,
+    }
 
 
 def main():
