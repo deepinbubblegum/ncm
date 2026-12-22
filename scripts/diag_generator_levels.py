@@ -276,15 +276,45 @@ def _analyze_token_diffs(
     return {"totals_all_20": totals, "totals_regressed_only": regressed_totals, "items": items}
 
 
+def _normalize_bench_for_eval(bench_path: Path) -> tuple[Path, bool]:
+    """Normalize HumanEval-style JSONL (`test` + `entry_point`) into `tests` so evaluate_pass1 actually runs check()."""
+    rows = [json.loads(ln) for ln in bench_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    needs_norm = any(("tests" not in r) and ("test" in r) for r in rows)
+    if not needs_norm:
+        return bench_path, False
+    norm_rows = []
+    for r in rows:
+        nr = dict(r)
+        if not nr.get("tests") and nr.get("test"):
+            test_src = str(nr["test"])
+            ep = str(nr.get("entry_point") or "")
+            if ep and f"check({ep})" not in test_src:
+                test_src = f"{test_src}\ncheck({ep})\n"
+            nr["tests"] = test_src
+        if not nr.get("tests"):
+            raise ValueError(f"Benchmark row {nr.get('id')} has neither 'tests' nor 'test'")
+        norm_rows.append(nr)
+    tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8")
+    try:
+        for nr in norm_rows:
+            tf.write(json.dumps(nr, ensure_ascii=False) + "\n")
+        return Path(tf.name), True
+    finally:
+        tf.close()
+
+
 def _score_texts(bench_path: Path, texts: list[str], timeout_s: float = 3.0) -> tuple[dict, dict[str, str]]:
+    eval_bench_path, is_tmp_bench = _normalize_bench_for_eval(bench_path)
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
         for i, txt in enumerate(texts):
             tf.write(json.dumps({"dataset_index": i, "output": txt}, ensure_ascii=False) + "\n")
         tmp_path = Path(tf.name)
     try:
-        res = evaluate_pass1(bench_path, tmp_path, timeout_s=timeout_s)
+        res = evaluate_pass1(eval_bench_path, tmp_path, timeout_s=timeout_s)
     finally:
         tmp_path.unlink(missing_ok=True)
+        if is_tmp_bench:
+            eval_bench_path.unlink(missing_ok=True)
     failures = {str(f["id"]): str(f.get("reason", "fail")) for f in res.get("failures", [])}
     return {
         "total": res["total"],
