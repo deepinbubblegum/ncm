@@ -119,16 +119,38 @@ def _predict_level_greedy(
     dev = prefix_emb.device
     if lvl_i == 0:
         if model.query_level0:
+            l0 = model.levels[0]
+            m0 = torch.zeros(1, 1, l0, P + l0, device=dev) + F.pad(pbias, (0, l0))
+            if model.l0_ar:
+                vq = model.vqvae_local[0].vq
+                _E0 = vq.embeddings[0]
+                m0[:, :, :, P:] = m0[:, :, :, P:] + torch.triu(
+                    torch.full((l0, l0), float("-inf"), device=dev), diagonal=1
+                )
+                base_q = model.build_l0_query_input(B, prefix_emb.dtype)
+                x_in_ar, codes = base_q, []
+                for t in range(l0):
+                    q0 = model.transformer.wte(x_in_ar)
+                    if not model.use_rope:
+                        q0 = q0 + model.wpe(model.wp_1L[:, :l0])
+                    if model.config.use_level_encoding:
+                        q0 = q0 + model.transformer.wle(model.lvl_1L[:, :l0])
+                    logits = model._kv_level(q0, prefix_kv, m0, rope_p, 0)
+                    codes.append(logits[:, t : t + 1, :].argmax(dim=-1))
+                    if t + 1 < l0:
+                        known = torch.cat(codes, dim=1)
+                        x_in_ar = torch.cat(
+                            [base_q[:, :1], _E0(known).to(base_q.dtype), base_q[:, t + 2 :]], dim=1
+                        )
+                return torch.cat(codes, dim=1)
             _q0 = model.build_l0_query_input(B, prefix_emb.dtype)
-            if model.use_post_upsample_conv and not model.l0_ar:
+            if model.use_post_upsample_conv:
                 _q0 = model._apply_post_upsample_conv_single(_q0, 0)
             q0 = model.transformer.wte(_q0)
             if not model.use_rope:
-                q0 = q0 + model.wpe(model.wp_1L[:, : model.levels[0]])
+                q0 = q0 + model.wpe(model.wp_1L[:, :l0])
             if model.config.use_level_encoding:
-                q0 = q0 + model.transformer.wle(model.lvl_1L[:, : model.levels[0]])
-            l0 = model.levels[0]
-            m0 = torch.zeros(1, 1, l0, P + l0, device=dev) + F.pad(pbias, (0, l0))
+                q0 = q0 + model.transformer.wle(model.lvl_1L[:, :l0])
             logits = model._kv_level(q0, prefix_kv, m0, rope_p, 0)
         else:
             h = prefix_emb
@@ -327,6 +349,11 @@ def run_sft_level_ab(
                 print(f"SANITY B(k=0) vs model.generate(temp=0) exact code match: {exact_match_b0:.4f}")
                 if exact_match_b0 < 1.0:
                     print(f"WARNING: B(k=0) != model.generate(temp=0) on {(idx_b != gen_greedy).sum().item()}/{idx_b.numel()} positions!")
+                    per_lvl = [
+                        f"L{li}={(idx_b[:, s:e] == gen_greedy[:, s:e]).float().mean().item():.4f}"
+                        for li, (s, e) in enumerate(offsets)
+                    ]
+                    print("  per-level match: " + " ".join(per_lvl))
             res_b = _score_texts(bench_path, _decode_idx_to_texts(vqvae, idx_b, pre_tok, eos_id, ctx_len), timeout_s=timeout_s)
             mode_b[str(k)] = res_b
 
