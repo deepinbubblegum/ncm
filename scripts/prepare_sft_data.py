@@ -32,6 +32,8 @@ from tokenization.bpe_tokenizer import (
     LEGACY_GPT2_PRETOKENIZE_PATTERN,
     THAI_CODE_PRETOKENIZE_PATTERN,
     THAI_CODE_V2_PRETOKENIZE_PATTERN,
+    mark_thai_words,
+    resolve_pretokenizer,
 )
 
 
@@ -219,11 +221,7 @@ def _load_tokenizer(tok_dir: Path, vocab_size: int | None):
     vocab = pickle.loads((tok_dir / f"bpe_vocab_{vs}.pickle").read_bytes())
     merges = pickle.loads((tok_dir / f"bpe_merges_{vs}.pickle").read_bytes())
     special_tokens = meta.get("special_tokens") or {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>"}
-    pattern = meta.get("pretokenize_pattern") or {
-        "thai_code_v2": THAI_CODE_V2_PRETOKENIZE_PATTERN,
-        "thai_code": THAI_CODE_PRETOKENIZE_PATTERN,
-    }.get(meta.get("pretokenizer", "thai_code_v2"), LEGACY_GPT2_PRETOKENIZE_PATTERN)
-    tok = BPETokenizer(vocab, merges, special_tokens=special_tokens, pretokenize_pattern=pattern)
+    tok = BPETokenizer(vocab, merges, special_tokens=special_tokens, **resolve_pretokenizer(meta))
     hf_json = tok_dir / f"tokenizer_hf_{vs}.json"
     hf_tok = None
     if hf_json.is_file():
@@ -321,7 +319,7 @@ def main():
 
     def encode_fast(text: str) -> list[int]:
         if hf_tok is not None:
-            return list(hf_tok.encode(text).ids)
+            return list(hf_tok.encode(mark_thai_words(text, tok.word_segmenter)).ids)
         return tok.encode(text)
 
     def iter_records():

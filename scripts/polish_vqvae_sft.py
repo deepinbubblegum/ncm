@@ -32,6 +32,7 @@ from tokenization.bpe_tokenizer import (
     LEGACY_GPT2_PRETOKENIZE_PATTERN,
     THAI_CODE_PRETOKENIZE_PATTERN,
     THAI_CODE_V2_PRETOKENIZE_PATTERN,
+    resolve_pretokenizer,
 )
 from utils.train_utils import (
     cosine_lr,
@@ -58,12 +59,7 @@ def _load_bpe(data_dir: Path, vocab_size: int) -> tuple[BPETokenizer, dict]:
     meta = json.loads((data_dir / "meta.json").read_text(encoding="utf-8"))
     vocab = pickle.loads((data_dir / f"bpe_vocab_{vocab_size}.pickle").read_bytes())
     merges = pickle.loads((data_dir / f"bpe_merges_{vocab_size}.pickle").read_bytes())
-    pat_name = meta.get("pretokenizer", "thai_code_v2")
-    pat = meta.get("pretokenize_pattern") or {
-        "thai_code_v2": THAI_CODE_V2_PRETOKENIZE_PATTERN,
-        "thai_code": THAI_CODE_PRETOKENIZE_PATTERN,
-    }.get(pat_name, LEGACY_GPT2_PRETOKENIZE_PATTERN)
-    return BPETokenizer(vocab, merges, special_tokens=meta["special_tokens"], pretokenize_pattern=pat), meta
+    return BPETokenizer(vocab, merges, special_tokens=meta["special_tokens"], **resolve_pretokenizer(meta)), meta
 
 
 def build_special_tag_weights(

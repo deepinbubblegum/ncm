@@ -39,6 +39,11 @@ from tokenization.bpe_tokenizer import (
     LEGACY_GPT2_PRETOKENIZE_PATTERN,
     THAI_CODE_PRETOKENIZE_PATTERN,
     THAI_CODE_V2_PRETOKENIZE_PATTERN,
+    THAI_CODE_V3_PRETOKENIZE_PATTERN,
+    PRETOKENIZERS,
+    WORD_MARK,
+    mark_thai_words,
+    split_at_thai_words,
 )
 
 GPT2_PRETOKENIZE = re.compile(LEGACY_GPT2_PRETOKENIZE_PATTERN)
@@ -55,6 +60,8 @@ THINK_SPECIAL_TOKENS = {
 
 
 def get_pretokenize_pattern(mode: str) -> str:
+    if mode == "thai_code_v3":
+        return THAI_CODE_V3_PRETOKENIZE_PATTERN
     if mode == "thai_code_v2":
         return THAI_CODE_V2_PRETOKENIZE_PATTERN
     if mode == "thai_code":
@@ -67,7 +74,7 @@ def get_pretokenize_pattern(mode: str) -> str:
 def _clean_text(text: str, keep_whitespace: bool = False) -> str:
     if text is None:
         return ""
-    text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    text = str(text).replace("\r\n", "\n").replace("\r", "\n").replace(WORD_MARK, "")  # reserved private-use marker
     if keep_whitespace:
         # Preserve code indentation/newlines; only trim outer NUL/empty noise.
         return text.strip("\u0000")
@@ -285,12 +292,13 @@ def iter_cached_texts(cache_path: Path, max_docs: int | None = None):
                 break
 
 
-def pretokenize(text: str, pattern: re.Pattern | None = None):
+def pretokenize(text: str, pattern: re.Pattern | None = None, word_segmenter: str | None = None):
     pat = pattern or THAI_CODE_PRETOKENIZE
-    for m in pat.findall(text):
-        if not m:
-            continue
-        yield tuple(bytes([b]) for b in m.encode("utf-8"))
+    for piece in split_at_thai_words(text, word_segmenter):
+        for m in pat.findall(piece):
+            if not m:
+                continue
+            yield tuple(bytes([b]) for b in m.encode("utf-8"))
 
 
 def build_vocab_and_merges(
@@ -299,6 +307,7 @@ def build_vocab_and_merges(
     special_tokens: list[str],
     max_docs: int | None = None,
     pretokenize_pattern: str = THAI_CODE_PRETOKENIZE_PATTERN,
+    word_segmenter: str | None = None,
 ):
     if vocab_size < 256 + len(special_tokens):
         raise ValueError("vocab_size too small for bytes + special tokens")
@@ -308,7 +317,7 @@ def build_vocab_and_merges(
     seen = 0
     report_every = 1000
     for text in text_iter:
-        for tok in pretokenize(text, pattern=compiled_pat):
+        for tok in pretokenize(text, pattern=compiled_pat, word_segmenter=word_segmenter):
             if len(tok) > 1:
                 freq[tok] += 1
         seen += 1
@@ -402,8 +411,12 @@ def train_with_hf_tokenizers(
     special_tokens: list[str],
     max_docs: int | None = None,
     pretokenize_pattern: str = THAI_CODE_PRETOKENIZE_PATTERN,
+    word_segmenter: str | None = None,
 ):
-    """Fast BPE training via HuggingFace tokenizers (Rust). Returns (id->bytes vocab, merges, hf_tok)."""
+    """Fast BPE training via HuggingFace tokenizers (Rust). Returns (id->bytes vocab, merges, hf_tok).
+
+    With a word_segmenter the HF tokenizer expects texts already passed through mark_thai_words (WORD_MARK between
+    Thai words); its first pre-tokenizer step removes the mark, so merges never cross a segmented word."""
     from tokenizers import Regex, Tokenizer as HFTokenizer
     from tokenizers.models import BPE as HFBPE
     from tokenizers.trainers import BpeTrainer
@@ -411,7 +424,7 @@ def train_with_hf_tokenizers(
 
     texts = []
     for i, t in enumerate(text_iter, 1):
-        texts.append(t)
+        texts.append(mark_thai_words(t, word_segmenter))
         if i % 1000 == 0:
             print(f"  collected {i} docs for vocab...", flush=True)
         if max_docs and i >= max_docs:
@@ -421,10 +434,13 @@ def train_with_hf_tokenizers(
     tok = HFTokenizer(HFBPE(unk_token=None))
     # Split with Thai/code-aware regex FIRST, then apply ByteLevel with use_regex=False
     # so HF's built-in GPT-2 regex (\p{L} without \p{M}) never splits Thai tone/vowel marks.
-    tok.pre_tokenizer = Sequence([
+    steps = [
         Split(Regex(pretokenize_pattern), behavior="isolated"),
         ByteLevel(add_prefix_space=False, use_regex=False),
-    ])
+    ]
+    if word_segmenter:
+        steps.insert(0, Split(Regex(WORD_MARK), behavior="removed"))
+    tok.pre_tokenizer = Sequence(steps)
     trainer = BpeTrainer(
         vocab_size=vocab_size,
         min_frequency=2,
@@ -510,7 +526,7 @@ def write_bin(text_iter, tokenizer: BPETokenizer, out_path: Path, max_docs: int 
     return total, str(dtype)
 
 
-def write_bin_hf(text_iter, hf_tok, out_path: Path, max_docs: int | None, add_eos: bool, eos_id: int | None, label: str = ""):
+def write_bin_hf(text_iter, hf_tok, out_path: Path, max_docs: int | None, add_eos: bool, eos_id: int | None, label: str = "", word_segmenter: str | None = None):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     total = 0
@@ -536,7 +552,7 @@ def write_bin_hf(text_iter, hf_tok, out_path: Path, max_docs: int | None, add_eo
                     f.write(arr.tobytes())
                     total += len(arr)
         for text in text_iter:
-            batch.append(text)
+            batch.append(mark_thai_words(text, word_segmenter))
             n += 1
             if len(batch) >= BATCH:
                 flush(batch); batch = []
@@ -574,7 +590,7 @@ def main():
     ap.add_argument("--val-ratio", type=float, default=0.01)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--no-eos", action="store_true")
-    ap.add_argument("--pretokenizer", choices=["thai_code_v2", "thai_code", "gpt2"], default="thai_code_v2",
+    ap.add_argument("--pretokenizer", choices=["thai_code_v3", "thai_code_v2", "thai_code", "gpt2"], default="thai_code_v2",
                     help="pre-tokenization regex mode (default: thai_code_v2, isolates Thai script + keeps combining marks + clean code indents + 1-3 digit chunks)")
     ap.add_argument("--include-think-tokens", action="store_true",
                     help="include <|think|>, <|/think|>, <|answer|>, <|/answer|>, <|user|>, <|assistant|> special tokens")
@@ -588,6 +604,9 @@ def main():
     if args.include_think_tokens:
         special_tokens.update(THINK_SPECIAL_TOKENS)
     pretokenize_pattern = get_pretokenize_pattern(args.pretokenizer)
+    word_segmenter = PRETOKENIZERS[args.pretokenizer][1]
+    if word_segmenter:
+        import pythainlp  # fail early; the dictionary version defines the tokenization (recorded in meta.json)
 
     total_limit = args.max_docs or 0
     build_limit = args.vocab_max_docs or (min(total_limit, 5000) if total_limit else 5000)
@@ -608,6 +627,7 @@ def main():
                     list(special_tokens.values()),
                     max_docs=build_limit,
                     pretokenize_pattern=pretokenize_pattern,
+                    word_segmenter=word_segmenter,
                 )
             except Exception as e:
                 print(f"HF tokenizer training failed ({e}); falling back to slow Python BPE", flush=True)
@@ -621,8 +641,10 @@ def main():
                 list(special_tokens.values()),
                 max_docs=build_limit,
                 pretokenize_pattern=pretokenize_pattern,
+                word_segmenter=word_segmenter,
             )
-        tok = BPETokenizer(vocab, merges, special_tokens=special_tokens, pretokenize_pattern=pretokenize_pattern)
+        tok = BPETokenizer(vocab, merges, special_tokens=special_tokens, pretokenize_pattern=pretokenize_pattern,
+                           word_segmenter=word_segmenter)
         print(f"vocab ready: {len(vocab)} tokens, {len(merges)} merges", flush=True)
 
         # Quick script composition diagnostic on a bounded sample.
@@ -662,9 +684,9 @@ def main():
 
         if hf_tok is not None:
             print("encoding val...", flush=True)
-            val_total, val_dtype = write_bin_hf(iter_split("val"), hf_tok, out_dir / "val.bin", args.val_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="val")
+            val_total, val_dtype = write_bin_hf(iter_split("val"), hf_tok, out_dir / "val.bin", args.val_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="val", word_segmenter=word_segmenter)
             print("encoding train...", flush=True)
-            train_total, train_dtype = write_bin_hf(iter_split("train"), hf_tok, out_dir / "train.bin", args.train_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="train")
+            train_total, train_dtype = write_bin_hf(iter_split("train"), hf_tok, out_dir / "train.bin", args.train_max_docs or None, add_eos=not args.no_eos, eos_id=tok.eos_token_id, label="train", word_segmenter=word_segmenter)
         else:
             print("encoding val...", flush=True)
             val_total, val_dtype = write_bin(iter_split("val"), tok, out_dir / "val.bin", args.val_max_docs or None, add_eos=not args.no_eos, label="val")
@@ -688,6 +710,8 @@ def main():
         "vocab_size": args.vocab_size,
         "pretokenizer": args.pretokenizer,
         "pretokenize_pattern": pretokenize_pattern,
+        "word_segmenter": word_segmenter,
+        "pythainlp_version": (__import__("pythainlp").__version__ if word_segmenter else None),
         "special_tokens": special_tokens,
         "special_token_ids": tok.special_token_ids,
         "eos_token_id": tok.eos_token_id,
