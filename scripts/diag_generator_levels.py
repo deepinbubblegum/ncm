@@ -55,7 +55,7 @@ def _load_vqvae_and_gen(model_cfg_path: str, tok_ckpt: str, gen_ckpt: str, devic
 
     gen_raw = torch.load(gen_ckpt, map_location="cpu", weights_only=False)
     gen_sd = strip_orig_mod_prefix(gen_raw.get("model", gen_raw))
-    model = NextConceptTransformer(ncm_cfg, vqvae_model=vqvae).to(device).eval()
+    model = NextConceptTransformer(vqvae_local=vqvae, config=ncm_cfg).to(device).eval()
     missing, unexpected = model.load_state_dict(gen_sd, strict=False)
     # Fail immediately on any real missing/unexpected parameter (ignore frozen VQ/RoPE buffers only).
     missing_params = [k for k in missing if not k.startswith("vqvae_local.")]
