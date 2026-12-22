@@ -30,6 +30,7 @@ import json
 import math
 import pickle
 import re
+import secrets
 import subprocess
 import tempfile
 from collections import Counter
@@ -350,8 +351,12 @@ def evaluate_samples(samples_jsonl: Path, min_thai_thought_ratio: float = 0.6):
 
 
 def _run_python_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[bool, str]:
-    """Run extracted Python solution + unit-test asserts in an isolated subprocess with timeout."""
-    script = f"{code}\n\n{tests}\n"
+    """Run extracted Python solution + unit-test asserts in an isolated subprocess with timeout.
+
+    Passing needs exit code 0 AND a per-run random marker printed after the tests: code that exits early
+    (`sys.exit(0)` in a `__main__` block, `exit()`) never reaches the tests and must not count as a pass."""
+    done = f"__NCM_DONE_{secrets.token_hex(8)}__"
+    script = f"{code}\n\n{tests}\nprint({done!r})\n"
     try:
         ast.parse(code)
     except SyntaxError as e:
@@ -368,8 +373,10 @@ def _run_python_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[
             errors="replace",
             timeout=timeout_s,
         )
-        if proc.returncode == 0:
+        if proc.returncode == 0 and done in (proc.stdout or "").splitlines():
             return True, "ok"
+        if proc.returncode == 0:
+            return False, "exited before tests ran"
         err_lines = [ln for ln in (proc.stderr or "").splitlines() if ln.strip()]
         return False, err_lines[-1][:140] if err_lines else f"exit={proc.returncode}"
     except subprocess.TimeoutExpired:
@@ -412,6 +419,7 @@ def run_partial_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[
     except SyntaxError as e:
         return 0, len(lines), f"SyntaxError: {e.msg} (line {e.lineno})"
 
+    tag = f"__NCM_PASS_{secrets.token_hex(8)}__="  # random per run: the candidate cannot print a fake score
     harness = (
         f"{code}\n\n"
         f"_ncm_tests = {lines!r}\n"
@@ -424,7 +432,7 @@ def run_partial_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[
         "    except Exception as _e:\n"
         "        if not _ncm_err:\n"
         "            _ncm_err = f'{type(_e).__name__}: {_e}'[:120]\n"
-        "print(f'__NCM_PASS__={_ncm_ok}/{len(_ncm_tests)}|{_ncm_err}')\n"
+        f"print({tag!r} + f'{{_ncm_ok}}/{{len(_ncm_tests)}}|{{_ncm_err}}')\n"
     )
     with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
         tf.write(harness)
@@ -439,8 +447,8 @@ def run_partial_asserts(code: str, tests: str, timeout_s: float = 2.0) -> tuple[
             timeout=timeout_s,
         )
         for out_ln in reversed((proc.stdout or "").splitlines()):
-            if out_ln.startswith("__NCM_PASS__="):
-                payload = out_ln[len("__NCM_PASS__="):]
+            if out_ln.startswith(tag):
+                payload = out_ln[len(tag):]
                 counts, _, err = payload.partition("|")
                 p_s, _, t_s = counts.partition("/")
                 p_i, t_i = int(p_s), int(t_s)

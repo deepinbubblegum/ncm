@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import math
+import os
 import random
 
 import numpy as np
@@ -319,7 +320,10 @@ def save_checkpoint(path: Path, model, optimizer=None, step=0, extra=None, scale
             pass
     if extra:
         payload.update(extra)
-    torch.save(payload, path)
+    # write then rename: a disconnect mid-save (Colab/Drive) must not leave a half-written *_best.pt behind
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
 
 
 def prune_step_checkpoints(out_dir: Path, prefix: str, keep_last_k: int = 2) -> list[Path]:

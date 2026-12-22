@@ -1161,5 +1161,35 @@ class TestThaiNCMTraining(unittest.TestCase):
             self.assertGreater(len(tr_ids), 0)
 
 
+    def test_early_exit_is_not_a_pass(self):
+        from scripts.eval_thai_code import _run_python_asserts, run_partial_asserts
+        wrong = "def add(a, b):\n    return a - b\n\nif __name__ == '__main__':\n    import sys\n    sys.exit(0)\n"
+        ok, reason = _run_python_asserts(wrong, "assert add(1, 2) == 3")
+        self.assertFalse(ok, reason)
+        right = "def add(a, b):\n    return a + b\n"
+        self.assertEqual(_run_python_asserts(right, "assert add(1, 2) == 3"), (True, "ok"))
+        fake = "def add(a, b):\n    return a - b\nprint('__NCM_PASS__=2/2|', flush=True)\nimport os\nos._exit(0)\n"
+        self.assertEqual(run_partial_asserts(fake, "assert add(1, 2) == 3\nassert add(2, 2) == 4")[0], 0)
+
+    def test_prompt_doctests_run_isolated(self):
+        from utils.code_guards import count_prompt_doctests_passed
+        prompt = 'def f(x):\n    """\n    >>> f(1)\n    2\n    >>> f(2)\n    3\n    """\n'
+        self.assertEqual(count_prompt_doctests_passed("def f(x):\n    return x + 1\n", prompt, "f"), (2, 2))
+        # exit() and an endless loop in candidate code must neither kill nor hang the evaluation
+        self.assertEqual(count_prompt_doctests_passed("def f(x):\n    return x + 1\nexit()\n", prompt, "f"), (0, 2))
+        self.assertEqual(count_prompt_doctests_passed("def f(x):\n    while True:\n        pass\n", prompt, "f",
+                                                      timeout_s=1.0), (0, 2))
+
+    def test_save_checkpoint_replaces_atomically(self):
+        import tempfile
+        from utils.train_utils import load_checkpoint, save_checkpoint
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "best.pt"
+            m = torch.nn.Linear(2, 2)
+            save_checkpoint(path, m, step=3)
+            save_checkpoint(path, m, step=4)
+            self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["best.pt"])
+            self.assertEqual(torch.load(path, weights_only=False)["step"], 4)
+
 if __name__ == "__main__":
     unittest.main()

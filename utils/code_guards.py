@@ -420,26 +420,19 @@ def extract_prompt_doctests(prompt: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def count_prompt_doctests_passed(code: str, prompt: str, entry_point: str | None = None) -> tuple[int, int]:
-    """Run prompt doctests safely in an isolated namespace. Returns (passed, total)."""
+def count_prompt_doctests_passed(code: str, prompt: str, entry_point: str | None = None,
+                                 timeout_s: float = 2.0) -> tuple[int, int]:
+    """Run prompt doctests against a candidate in an isolated subprocess. Returns (passed, total)."""
     examples = extract_prompt_doctests(prompt)
     if not examples:
         return 0, 0
-    ns: dict = {}
-    try:
-        exec(compile(code, "<candidate>", "exec"), ns)
-    except Exception:
+    # Candidate code runs in a subprocess with a timeout: `exit()` or `while True:` in model output must not
+    # kill or hang the evaluation. Multi-line examples cannot be one assert line and count as not passed.
+    from scripts.eval_thai_code import run_partial_asserts
+    asserts = [f"assert ({src}) == ({want})" for src, want in examples if "\n" not in src and "\n" not in want]
+    if not asserts:
         return 0, len(examples)
-    passed = 0
-    for src, want in examples:
-        try:
-            val = eval(compile(src, "<doctest>", "eval"), ns)
-            want_val = ast.literal_eval(want)
-            if val == want_val:
-                passed += 1
-        except Exception:
-            if repr(ns.get("_", None)) == want:
-                passed += 1
+    passed, _, _ = run_partial_asserts(code, "\n".join(asserts), timeout_s=timeout_s)
     return passed, len(examples)
 
 
