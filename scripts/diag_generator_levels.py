@@ -50,7 +50,8 @@ def _load_vqvae_and_gen(model_cfg_path: str, tok_ckpt: str, gen_ckpt: str, devic
     if "levels" not in ncm_cfg:
         ncm_cfg.levels = list(vq_dict["vector_quantizer_config"]["levels"]["manual_levels"])
     if "vocab_sizes" not in ncm_cfg:
-        ncm_cfg.vocab_sizes = list(vq_dict["vector_quantizer_config"]["vqvae_vocab_size"])
+        vsz = vq_dict.get("vqvae_vocab_size") or vq_dict["vector_quantizer_config"]["vqvae_vocab_size"]
+        ncm_cfg.vocab_sizes = list(vsz)
 
     gen_raw = torch.load(gen_ckpt, map_location="cpu", weights_only=False)
     gen_sd = strip_orig_mod_prefix(gen_raw.get("model", gen_raw))
