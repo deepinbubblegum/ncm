@@ -1,0 +1,4 @@
+{"name":"thai_wiki","kind":"hf","dataset":"wikimedia/wikipedia","config":"20231101.th","split":"train","text_field":"text","weight":0.40,"max_docs":55000,"streaming":true,"min_chars":80}
+{"name":"en_wiki","kind":"hf","dataset":"wikimedia/wikipedia","config":"20231101.en","split":"train","text_field":"text","weight":0.15,"max_docs":25000,"streaming":true,"min_chars":80}
+{"name":"code_python","kind":"hf","dataset":"codeparrot/codeparrot-clean-valid","split":"train","text_field":"content","weight":0.35,"max_docs":45000,"streaming":true,"keep_whitespace":true,"min_chars":80}
+{"name":"code_py_instruct","kind":"hf","dataset":"iamtarun/python_code_instructions_18k_alpaca","split":"train","text_field":"prompt","weight":0.10,"max_docs":18000,"streaming":true,"keep_whitespace":true,"min_chars":60}

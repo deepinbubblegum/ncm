@@ -41,3 +41,41 @@ must all be rebuilt: v2 checkpoints and cached codes are invalid with the new id
 
 Segmentation cost: ~120k docs, ~1.1B chars (24% Thai). Locally 300 docs took 11 s on 1 worker and 5 s on 3,
 so roughly 40-75 min on a 2-4 core Colab VM.
+
+## v4 run (controlled ablation: only the BPE changes)
+
+Configs are exact copies of v3 with only data/output folders and `pretokenize_pattern: thai_code_v3` changed:
+`configs/data/thai_en_code_mix_v4.jsonl` (identical to v3), `configs/train/thai_en_code_med512_v4_{tokenizer,generator,tok_polish,tok_denoise}.yaml`,
+`configs/train/thai_think_med512_v4_{generator,model}.yaml`, `configs/train/thai_code_grpo_med512_v4.yaml`,
+`configs/generation/thai_think_med512_v4.yaml`. SFT data must be rebuilt with the v4 BPE into
+`data/thai_think_sft_512_r3_2s_v4` (`prepare_sft_data.py --tokenizer-dir data/thai_en_code_mix_32k_v4`).
+
+Data (same manifest, same counts as v3):
+
+    !python scripts/prepare_text_data.py --manifest configs/data/thai_en_code_mix_v4.jsonl \
+        --out-dir data/thai_en_code_mix_32k_v4 --vocab-size 32768 --vocab-max-docs 40000 --max-docs 120000 \
+        --pretokenizer thai_code_v3 --include-think-tokens
+
+Segmentation speed measured locally: ~59k chars/s per worker (15k docs, 36M chars in 51 s on 12 workers).
+For the ~1.1B-char corpus: ~2.5 h on 2 vCPUs, ~25 min on 12.
+
+Sanity check before training (must exit 0):
+
+    !python scripts/validate_dataset_pack.py --compare-bpe data/thai_en_code_mix_32k_v3 data/thai_en_code_mix_32k_v4 --strict
+
+Local result on BPEs trained from the same 4k docs (v2 pattern vs v3+LATTE): 0 round-trip failures,
+164/164 humaneval_th programs still parse; Thai chars/token 3.48 -> 3.30 (-5%), code 2.94 -> 3.07 (+4%).
+
+Gates (after each stage; v3 baselines in docs/gates/, base generator + tokenizer_best):
+
+    !python scripts/thai_lang_gate.py --set thai|code|code_th --config <v4 generator_base config.yaml> \
+        --tok-ckpt <v4 tokenizer_best.pt> --gen-ckpt <v4 generator_best.pt> --data-dir data/thai_en_code_mix_32k_v4 \
+        --ks 10,11 --out-json gate_v4_<set>.json
+
+| gate | v3 baseline | pass (pre-registered) |
+|---|---|---|
+| 1 all_clean Thai CER | 0.27% | <= 0.5% |
+| 2 B(11) Thai CER (thai set) | 28.3% | <= 25.5% pass, > 28.3% fail |
+| 2 B(10) Thai CER (thai set) | 62.2% | not worse |
+| 3 humaneval_th nodoc all_clean / B(11) raw | 123 / 42 | all_clean >= 123 |
+| side: Thai chars invented in pure code (code set) | B(11) 269, B(10) 797 | report |

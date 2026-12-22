@@ -7,6 +7,9 @@ Checks:
   4) Token length budget against `prefix_len` / `target_len` (when `--tokenizer-dir` is given)
   5) Zero-leakage check: `sft ∩ rl == ∅` and `(sft ∪ rl) ∩ exclude == ∅`
      by normalized prompt hash and Python `def <name>` / `entry_point`.
+  6) `--compare-bpe REF_DIR NEW_DIR` (BPE change, e.g. v3 -> v4 with LATTE): every text must round-trip
+     through the new BPE byte-for-byte, Python that parses before must still parse after, and Thai / code
+     chars-per-token are reported for both BPEs. Texts: the locked gate windows + any --sft-jsonl answers.
 
 Example:
   python scripts/validate_dataset_pack.py \
@@ -250,6 +253,52 @@ def validate_pack(
     return report
 
 
+DEFAULT_COMPARE_TEXTS = ["eval_data/thai_lang_gate.jsonl", "eval_data/code_lang_gate.jsonl",
+                         "eval_data/code_th_lang_gate.jsonl", "eval_data/humaneval_th/humaneval_th.jsonl"]
+_THAI_CH = re.compile(r"[\u0E00-\u0E7F]")
+
+
+def compare_bpe(ref_dir: Path, new_dir: Path, text_files: list[Path], vocab_size: int) -> dict:
+    """Round-trip, Python-syntax and chars/token check of a new BPE against a reference BPE."""
+    ref, new = _load_bpe_from_dir(ref_dir, vocab_size), _load_bpe_from_dir(new_dir, vocab_size)
+    out = {"ref_dir": str(ref_dir), "new_dir": str(new_dir),
+           "new_word_segmenter": getattr(new, "word_segmenter", None), "files": {}}
+    bad_roundtrip = bad_syntax = 0
+    for f in text_files:
+        rows = [json.loads(l) for l in f.read_text(encoding="utf-8").split("\n") if l.strip()]
+        # gate windows carry "text"; humaneval-style rows are complete programs (prompt + solution + tests)
+        texts = [r["text"] if "text" in r else r["prompt"] + r["canonical_solution"] + "\n" + r.get("test", "")
+                 for r in rows]
+        st = {"texts": len(texts), "roundtrip_fail": 0, "py_parsed": 0, "py_broken_after": 0,
+              "thai": [0, 0, 0], "other": [0, 0, 0]}  # [chars, ref tokens, new tokens] by text majority script
+        for t in texts:
+            r_ids, n_ids = ref.encode(t), new.encode(t)
+            dec = new.decode(n_ids)
+            if dec != t:
+                st["roundtrip_fail"] += 1
+            try:  # only texts that are valid Python before (complete programs) are checked
+                ast.parse(t)
+            except (SyntaxError, ValueError):
+                pass
+            else:
+                st["py_parsed"] += 1
+                try:
+                    ast.parse(dec)
+                except (SyntaxError, ValueError):
+                    st["py_broken_after"] += 1
+            letters = [c for c in t if c.isalpha()]
+            key = "thai" if letters and sum(bool(_THAI_CH.match(c)) for c in letters) / len(letters) >= 0.5 else "other"
+            st[key][0] += len(t); st[key][1] += len(r_ids); st[key][2] += len(n_ids)
+        for key in ("thai", "other"):
+            c, a, b = st.pop(key)
+            st[f"{key}_chars_per_token_ref"] = round(c / a, 3) if a else None
+            st[f"{key}_chars_per_token_new"] = round(c / b, 3) if b else None
+        bad_roundtrip += st["roundtrip_fail"]; bad_syntax += st["py_broken_after"]
+        out["files"][str(f)] = st
+    out["roundtrip_fail"], out["py_broken_after"] = bad_roundtrip, bad_syntax
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sft-jsonl", default=None)
@@ -265,7 +314,24 @@ def main():
     ap.add_argument("--timeout-s", type=float, default=2.0)
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--strict", action="store_true", help="Exit non-zero if any leakage, bad JSON, or failed code test exists")
+    ap.add_argument("--compare-bpe", nargs=2, metavar=("REF_DIR", "NEW_DIR"), default=None,
+                    help="check a new BPE against a reference BPE (round-trip, Python syntax, chars/token)")
+    ap.add_argument("--compare-texts", nargs="*", default=DEFAULT_COMPARE_TEXTS)
     args = ap.parse_args()
+
+    if args.compare_bpe:
+        crep = compare_bpe(Path(args.compare_bpe[0]), Path(args.compare_bpe[1]),
+                           [Path(p) for p in args.compare_texts], args.vocab_size)
+        print(json.dumps(crep, ensure_ascii=False, indent=2))
+        if args.out_json:
+            Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out_json).write_text(json.dumps(crep, ensure_ascii=False, indent=2), encoding="utf-8")
+        if args.strict and (crep["roundtrip_fail"] or crep["py_broken_after"]):
+            print(f"STRICT CHECK FAILED: roundtrip_fail={crep['roundtrip_fail']} "
+                  f"py_broken_after={crep['py_broken_after']}", file=sys.stderr)
+            raise SystemExit(1)
+        if not args.sft_jsonl and not args.rl_jsonl:
+            return
 
     if not args.sft_jsonl and not args.rl_jsonl:
         raise ValueError("Provide --sft-jsonl and/or --rl-jsonl")
