@@ -518,7 +518,10 @@ def main():
                     help="full: compile entire forward pass (more fusion, clean state_dict); blocks: compile each transformer block")
     ap.add_argument("--preview-tokenizer-dir", default=None,
                     help="optional BPE tokenizer dir to print 2 live Thai samples at each conditional eval_every")
+    ap.add_argument("--stop-after-hours", type=float, default=0.0,
+                    help="save a resumable generator_step_<N>.pt and exit after this many hours (Kaggle 12h sessions); 0 = off")
     args = ap.parse_args()
+    deadline = time.monotonic() + args.stop_after_hours * 3600 if args.stop_after_hours > 0 else None
     if args.resume and args.init_from:
         raise ValueError("Use either --resume or --init-from, not both")
 
@@ -725,7 +728,8 @@ def main():
             if backup is not None:
                 ema.restore(model, backup)
 
-        if (step + 1) % save_every == 0 or step + 1 == total_steps:
+        out_of_time = deadline is not None and step + 1 < total_steps and time.monotonic() >= deadline
+        if (step + 1) % save_every == 0 or step + 1 == total_steps or out_of_time:
             t_save = time.perf_counter()
             ckpt_path = out_dir / f"generator_step_{step+1}.pt"
             extra = {
@@ -741,6 +745,9 @@ def main():
             keep_k = int(cfg.train.get("keep_last_k", 2))
             prune_step_checkpoints(out_dir, "generator", keep_last_k=keep_k)
             print(f"saved {ckpt_path} ({time.perf_counter()-t_save:.1f}s)")
+        if out_of_time:
+            print(f"stopped at step {step+1}/{total_steps} (--stop-after-hours {args.stop_after_hours}); resume with --resume {ckpt_path}")
+            return
 
     # Bundle inference stats (level0_unigram / token_unigram) into final checkpoint without redundant Drive writes.
     inf_stats = build_inference_stats(vqvae, train_data, data_mode, cfg, device, pad_id=pad_id)
