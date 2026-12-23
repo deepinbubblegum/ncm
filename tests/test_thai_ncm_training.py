@@ -1239,6 +1239,17 @@ class TestThaiNCMTraining(unittest.TestCase):
         allowed, lines = guard_byte_mask(cut)
         self.assertTrue(all(allowed[:cut.index(b"<|/think|>")]))
         self.assertFalse(any(allowed[cut.index("ข".encode()):][:3]))
+        # a bare ``` opener cut before its close: the text before it is prose, the code after it is code
+        bare = ("<|answer|>คำตอบ:\n```\n" + code).encode()
+        allowed, lines = guard_byte_mask(bare)
+        self.assertGreaterEqual(lines, 3)
+        self.assertTrue(all(allowed[bare.index("คำตอบ".encode()):bare.index(b"```")]))
+        self.assertFalse(any(allowed[bare.index("ข".encode()):][:3]))
+        # a bare ``` that closes a block the window opened inside of (code lines before it)
+        closing = (code + "```\nอธิบายเพิ่มเติม<|/answer|>").encode()
+        allowed, _ = guard_byte_mask(closing)
+        self.assertFalse(any(allowed[closing.index("ข".encode()):][:3]))
+        self.assertTrue(all(allowed[closing.index("อธิบาย".encode()):closing.index(b"<|/answer|>")]))
         # plain .py file: a ``` line inside a docstring is not a fence
         py = ('def g():\n    """\n    ```\n    """\n' + code).encode()
         allowed, _ = guard_byte_mask(py)

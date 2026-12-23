@@ -181,6 +181,9 @@ class Generator:
         self.refiner_conf_threshold = float(settings.get('refiner_conf_threshold', 0.0) or 0.0)
         self.refiner_mode = str(settings.get('refiner_mode', 'parallel'))
         ref_spec = settings.get('refiner_checkpoint')
+        if ref_spec and self.refiner_mode == 'causal' and self.thai_mask is not None:
+            # refine_causal picks tokens itself, so the guard would silently not run
+            raise ValueError("generation.script_guard is not supported with refiner_mode: causal (use parallel)")
         if ref_spec:
             from models.refiner import CausalTokenRefiner, build_ascii_ident_token_mask
             ref_path = self.checkpoint_dir / str(ref_spec) if not Path(str(ref_spec)).is_absolute() else Path(str(ref_spec))

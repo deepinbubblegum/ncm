@@ -598,7 +598,10 @@ def prose_byte_mask(data: bytes) -> list[bool]:
                 e = data.find(b"\n", k)
                 return n if e < 0 else e + 1
             first_line = data[fences[0]:eol(fences[0])].strip()
-            inside = len(fences) % 2 == 1 and first_line == b"```"  # odd and bare: the window opens mid-block
+            # odd and bare: either the window opens mid-block (this fence closes it) or a bare opener was cut
+            # before its close; only Python-shaped lines before it say the window opened inside code
+            inside = (len(fences) % 2 == 1 and first_line == b"```"
+                      and _code_line_count(data[:fences[0]], out[:fences[0]]) >= 2)
             start = 0
             for f in fences + [n]:
                 if not inside:

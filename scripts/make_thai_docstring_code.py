@@ -381,6 +381,16 @@ class TyphoonTranslator:
 # main: resumable, checkpointed
 # ---------------------------------------------------------------------------
 
+def _drop_partial_tail(p: Path) -> None:
+    """Cut a half-written last line (buffered write killed mid-line) so appended rows start on a new line."""
+    if not p.exists():
+        return
+    data = p.read_bytes()
+    if data and not data.endswith(b"\n"):
+        with open(p, "r+b") as f:
+            f.truncate(data.rfind(b"\n") + 1)  # no newline at all -> 0: the only line was partial
+
+
 def _read_keys(p: Path) -> tuple[set[str], int]:
     keys, n = set(), 0
     if p.exists():
@@ -494,6 +504,8 @@ def main():
         return
     rej_p = out_p.with_name(out_p.name + ".rejects.jsonl")
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    for p in (out_p, rej_p):
+        _drop_partial_tail(p)
     done_keys, kept = _read_keys(out_p)
     rej_keys, _ = _read_keys(rej_p)
     seen = done_keys | rej_keys

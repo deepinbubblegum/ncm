@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from scripts.make_thai_docstring_code import (
-    _read_keys, find_segments, iter_functions, leaks, load_eval_guard, non_literal_bytes, protect, restore,
+    _drop_partial_tail, _read_keys, find_segments, iter_functions, leaks, load_eval_guard, non_literal_bytes, protect, restore,
     sft_row, split_pretrain_sft, translate_function,
 )
 
@@ -129,6 +129,21 @@ class TestThaiDocstringCode(unittest.TestCase):
             p.write_text('{"key": "1:a:1"}\n{"key": "2:b:1"}\n{"key": "3:c', encoding="utf-8")
             keys, n = _read_keys(p)
             self.assertEqual((keys, n), ({"1:a:1", "2:b:1"}, 2))
+
+    def test_partial_tail_is_cut_before_append(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "o.jsonl"
+            p.write_text('{"key": "1:a:1"}\n{"key": "2:ข', encoding="utf-8")  # killed mid-row, mid-UTF-8 is fine too
+            _drop_partial_tail(p)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write('{"key": "3:c:1"}\n')
+            self.assertEqual([json.loads(l)["key"] for l in p.read_text(encoding="utf-8").splitlines()],
+                             ["1:a:1", "3:c:1"])
+            q = Path(d) / "only.jsonl"
+            q.write_text('{"key": "1:a', encoding="utf-8")
+            _drop_partial_tail(q)
+            self.assertEqual(q.read_bytes(), b"")
+            _drop_partial_tail(Path(d) / "missing.jsonl")  # no file: nothing to do
 
     def test_sft_row_and_split(self):
         th = ('def add(a, b=1):\n    """บวกเลขสองจำนวนเข้าด้วยกัน\n\n    Args:\n        a: ตัวตั้งที่ต้องการบวกเข้าไป\n'
