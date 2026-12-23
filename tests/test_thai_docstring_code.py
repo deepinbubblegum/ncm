@@ -8,7 +8,7 @@ from pathlib import Path
 
 from scripts.make_thai_docstring_code import (
     _read_keys, find_segments, iter_functions, leaks, load_eval_guard, non_literal_bytes, protect, restore,
-    translate_function,
+    sft_row, split_pretrain_sft, translate_function,
 )
 
 SRC = '''@cache
@@ -129,6 +129,24 @@ class TestThaiDocstringCode(unittest.TestCase):
             p.write_text('{"key": "1:a:1"}\n{"key": "2:b:1"}\n{"key": "3:c', encoding="utf-8")
             keys, n = _read_keys(p)
             self.assertEqual((keys, n), ({"1:a:1", "2:b:1"}, 2))
+
+    def test_sft_row_and_split(self):
+        th = ('def add(a, b=1):\n    """บวกเลขสองจำนวนเข้าด้วยกัน\n\n    Args:\n        a: ตัวตั้งที่ต้องการบวกเข้าไป\n'
+              '    -------\n    """\n    # ตรวจสอบชนิดข้อมูลก่อนเสมอ\n    s = a + b  # รวมค่าทั้งสองเข้าด้วยกัน\n    return s\n')
+        row = sft_row(th)
+        self.assertEqual(row["prompt"], "เขียนฟังก์ชัน add(a, b) ที่บวกเลขสองจำนวนเข้าด้วยกัน")
+        self.assertEqual(row["think"], "ตรวจสอบชนิดข้อมูลก่อนเสมอ รวมค่าทั้งสองเข้าด้วยกัน")  # comments, in order
+        self.assertEqual(row["answer"], "```python\n" + th.rstrip() + "\n```")
+        one = th.replace("    # ตรวจสอบชนิดข้อมูลก่อนเสมอ\n", "")  # < 2 comments: Thai docstring lines instead
+        self.assertEqual(sft_row(one)["think"], "a: ตัวตั้งที่ต้องการบวกเข้าไป")  # no "Args:", no rule line
+        self.assertIsNone(sft_row('def f():\n    """Only English here."""\n    return 1\n'))
+
+        rows = [{"key": f"{i}:add:1", "text": th if i % 2 else 'def g():\n    """x"""\n'} for i in range(10)]
+        pre, sft = split_pretrain_sft(rows, 3)
+        self.assertEqual(len(sft), 3)
+        self.assertEqual(len(pre), 7)
+        self.assertEqual({r["key"] for r in pre} | {r["key"] for r in sft}, {r["key"] for r in rows})
+        self.assertEqual(split_pretrain_sft(list(reversed(rows)), 3), (pre, sft))  # order-independent
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ Output: one JSON line per kept function ({"key", "name", "text", "original", ...
 
   python scripts/make_thai_docstring_code.py --out data/thai_docstring_code.jsonl --target 10000
   python scripts/make_thai_docstring_code.py --out /tmp/sample50.jsonl --target 50 --shuffle-buffer 5000 --review-md /tmp/sample50.md
+  python scripts/make_thai_docstring_code.py --out data/thai_docstring_code.jsonl --split-sft 2000 \\
+      --sft-out data/thai_docstring_sft.jsonl --pretrain-out data/thai_docstring_pretrain.jsonl
 """
 
 from __future__ import annotations
@@ -405,6 +407,56 @@ def _docs(args):
         yield i, r[args.text_field]
 
 
+def _one_line(s: str) -> str:
+    return " ".join(s.split())
+
+
+def _thai_line(s: str) -> str | None:
+    """A docstring/comment line as plain Thai prose (Markdown/list/header marks stripped), or None if it is
+    not mostly Thai (field definitions, rule lines, code)."""
+    s = _one_line(re.sub(r"^\s*(?:#+|[-*+]|\d+[.)])\s+", "", s))
+    letters = LETTER.findall(s)
+    return s if letters and sum(bool(THAI.match(c)) for c in letters) >= 0.5 * len(letters) else None
+
+
+def sft_row(text: str) -> dict | None:
+    """A translated function -> {"prompt","think","answer"} in the thai_python_think_sft.jsonl format, or None.
+
+    prompt = signature + first docstring paragraph; think = the Thai comments in code order (the steps of the
+    logic), else the mostly-Thai lines of the rest of the docstring; answer = the whole function in a python fence."""
+    fn = ast.parse(text).body[0]
+    doc = ast.get_docstring(fn) or ""
+    paras = [p for p in re.split(r"\n\s*\n", doc) if p.strip()]
+    first = _thai_line(paras[0]) if paras else None
+    if not first:
+        return None
+    comments = [c for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                if t.type == tokenize.COMMENT and (c := _thai_line(t.string.lstrip("#")))]
+    # section headers ("Args:", "Returns" -> "คืนค่า") are one short word, or end with a colon
+    rest = [ln for p in paras[1:] for line in p.split("\n")
+            if (ln := _thai_line(line)) and not ln.endswith(":") and (" " in ln or len(ln) >= 16)]
+    steps = comments if len(comments) >= 2 else rest
+    if len(THAI.findall(" ".join(steps))) < 20:
+        return None
+    sig = f"{fn.name}({', '.join(a.arg for a in fn.args.args)})"
+    return {"prompt": f"เขียนฟังก์ชัน {sig} ที่{first}", "think": " ".join(steps),
+            "answer": f"```python\n{text.rstrip()}\n```"}
+
+
+def split_pretrain_sft(rows: list[dict], sft_n: int) -> tuple[list[dict], list[dict]]:
+    """Fixed split by key hash: up to sft_n rows that make an SFT row go to SFT, every other row to pretrain."""
+    import hashlib
+    order = sorted(rows, key=lambda r: hashlib.sha1(r["key"].encode()).hexdigest())
+    pretrain, sft = [], []
+    for r in order:
+        s = sft_row(r["text"]) if len(sft) < sft_n else None
+        if s:
+            sft.append({"key": r["key"], **s})
+        else:
+            pretrain.append({"key": r["key"], "text": r["text"]})
+    return pretrain, sft
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
@@ -422,9 +474,24 @@ def main():
     ap.add_argument("--flush-every", type=int, default=100, help="fsync both output files every N functions")
     ap.add_argument("--exclude", nargs="*", default=["eval_data/humaneval_th/humaneval_th.jsonl", "eval_data/thai_code_pass1.jsonl"])
     ap.add_argument("--review-md", default=None, help="write original vs Thai side by side for reading")
+    ap.add_argument("--split-sft", type=int, default=None, metavar="N",
+                    help="no translation: split the finished --out into N SFT rows (--sft-out) and the rest (--pretrain-out)")
+    ap.add_argument("--sft-out", default=None)
+    ap.add_argument("--pretrain-out", default=None)
     args = ap.parse_args()
 
     out_p = Path(args.out)
+    if args.split_sft is not None:
+        if not (args.sft_out and args.pretrain_out):
+            ap.error("--split-sft needs --sft-out and --pretrain-out")
+        rows = [json.loads(l) for l in out_p.read_text(encoding="utf-8").split("\n") if l.strip()]
+        pretrain, sft = split_pretrain_sft(rows, args.split_sft)
+        for path, part in ((args.sft_out, sft), (args.pretrain_out, pretrain)):
+            Path(path).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in part), encoding="utf-8")
+        print(f"{len(rows)} rows -> sft {len(sft)} ({args.sft_out}), pretrain {len(pretrain)} ({args.pretrain_out})")
+        if len(sft) < args.split_sft:
+            print(f"warning: only {len(sft)} rows have a Thai first paragraph and Thai steps (asked {args.split_sft})")
+        return
     rej_p = out_p.with_name(out_p.name + ".rejects.jsonl")
     out_p.parent.mkdir(parents=True, exist_ok=True)
     done_keys, kept = _read_keys(out_p)
