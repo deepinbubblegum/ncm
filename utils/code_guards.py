@@ -569,7 +569,7 @@ def python_literal_byte_mask(data: bytes) -> list[bool]:
 
 _PROSE_SPANS = ((b"<|think|>", b"<|/think|>"), (b"<|user|>", b"<|assistant|>"))
 _CHAT_TAGS = (b"<|think|>", b"<|/think|>", b"<|answer|>", b"<|/answer|>", b"<|user|>", b"<|assistant|>")
-_FENCE_RE = re.compile(rb"^[ \t]*```", re.M)
+_FENCE_RE = re.compile(rb"(?:^|(?<=\|>))[ \t]*```", re.M)  # at a line start, or right after a chat tag
 
 
 def prose_byte_mask(data: bytes) -> list[bool]:

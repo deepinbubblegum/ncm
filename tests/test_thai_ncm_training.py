@@ -1255,5 +1255,69 @@ class TestThaiNCMTraining(unittest.TestCase):
         allowed, _ = guard_byte_mask(py)
         self.assertFalse(any(allowed[py.index("ข".encode()):][:3]))
 
+    def test_script_guard_cot_edge_cases(self):
+        from types import SimpleNamespace
+        from utils.code_guards import apply_script_guard, guard_byte_mask, thai_token_mask
+
+        def span_ok(data, allowed, s):
+            i = data.index(s.encode())
+            return all(allowed[i:i + len(s.encode())])
+
+        def span_banned(data, allowed, s):
+            i = data.index(s.encode())
+            return not any(allowed[i:i + len(s.encode())])
+
+        code = "def f(x):\n    if x:\n        return ข\n    for i in x:\n        pass\n"
+
+        # <|think|> opened and never closed (window ends mid-CoT): all of it is CoT, even code-shaped lines
+        data = ("<|think|>ลองคิดก่อน\ndef g(y):\n    if y:\n        return ค\n    for j in y:\n        pass\n").encode()
+        allowed, lines = guard_byte_mask(data)
+        self.assertEqual(lines, 0)
+        self.assertTrue(all(allowed))
+
+        # a code example inside a closed CoT: its Thai stays; Thai in the real answer's code is still banned
+        data = ("<|think|>ตัวอย่าง:\ndef g(y):\n    return ค\nแล้วค่อย วน ต่อ<|/think|><|answer|>```python\n" + code
+                + "```<|/answer|>").encode()
+        allowed, lines = guard_byte_mask(data)
+        self.assertGreaterEqual(lines, 3)
+        for s in ("ตัวอย่าง", "ค", "แล้วค่อย"):
+            self.assertTrue(span_ok(data, allowed, s), s)
+        self.assertTrue(span_banned(data, allowed, "ข"))
+
+        # Thai in strings, comments and the docstring of the answer's code is allowed; in names it is not
+        body = ('def h(x):\n    """คืนค่าคำทักทาย"""\n    msg = "สวัสดี"  # ทักทาย\n    if x:\n'
+                "        return 'ลาก่อน'\n    return ง\n")
+        data = ("<|think|>คิดสั้นๆ<|/think|><|answer|>```python\n" + body + "```<|/answer|>").encode()
+        allowed, lines = guard_byte_mask(data)
+        self.assertGreaterEqual(lines, 3)
+        for s in ("คืนค่าคำทักทาย", "สวัสดี", "# ทักทาย", "ลาก่อน"):
+            self.assertTrue(span_ok(data, allowed, s), s)
+        self.assertTrue(span_banned(data, allowed, "ง"))
+
+        # '#' and an unmatched quote in the CoT must not open a comment/string that swallows the code
+        data = ("<|think|>ข้อ #1 ใช้ 'x แบบนี้ \"\"\" ก็ได้<|/think|><|answer|>```python\n" + code
+                + "```<|/answer|>").encode()
+        allowed, _ = guard_byte_mask(data)
+        self.assertTrue(span_banned(data, allowed, "ข\n"))
+
+        # end to end on BPE logits: chat tags are single tokens; only the code slot changes
+        pieces = ["<|think|>", "คิด", "<|/think|>", "<|answer|>", "```python\n", "def f(x):\n", "    if x:\n",
+                  "        return ", "ข", "\n", "    for i in x:\n", "        pass  # ", "ค", "\n", "```", "<|/answer|>",
+                  "y"]
+        tok = SimpleNamespace(vocab={i: t.encode() for i, t in enumerate(pieces)})
+        V = len(pieces)
+        mask = thai_token_mask(tok, V)
+        logits = torch.zeros(1, V - 1, V)
+        logits[0, torch.arange(V - 1), torch.arange(V - 1)] = 2.0
+        logits[0, 8, V - 1] = 1.0  # second choice for the Thai-in-code slot
+        out = apply_script_guard(logits, tok, mask).argmax(-1)[0].tolist()
+        self.assertEqual(out[8], V - 1)
+        self.assertEqual(out[:8] + out[9:], list(range(8)) + list(range(9, V - 1)))  # CoT/comment Thai kept
+
+        # an unclosed CoT window is never guarded
+        cot = torch.zeros(1, 3, V)
+        cot[0, 0, 0] = cot[0, 1, 1] = cot[0, 2, 5] = 2.0
+        self.assertTrue(torch.equal(apply_script_guard(cot, tok, mask), cot))
+
 if __name__ == "__main__":
     unittest.main()
