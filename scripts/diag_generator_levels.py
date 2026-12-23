@@ -749,9 +749,12 @@ def main():
     ap.add_argument("--save-ids", action="store_true", help="Store clean/pred BPE ids of the captured B(k) for offline analysis")
     ap.add_argument("--prefix-head", default=None, help="prompt_head_best.pt from train_prompt_decoder.py: decode with the prompt-conditioned head (v4)")
     ap.add_argument("--script-guard", action="store_true",
-                    help="v4.1: mask Thai BPE tokens outside strings/comments of Python windows (refiner path not covered)")
+                    help="v4.1: mask Thai BPE tokens outside strings/comments of Python windows (not with --refiner-ckpt)")
     ap.add_argument("--strip-docstring", action="store_true", help="Remove the entry function's docstring from the target")
     args = ap.parse_args()
+    if args.script_guard and args.refiner_ckpt:
+        # the refiner path picks tokens without the guard: its numbers would be labelled guarded but are not
+        ap.error("--script-guard is not supported with --refiner-ckpt")
 
     set_seed(args.seed)
     device = get_device(args.device)

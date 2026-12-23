@@ -592,16 +592,16 @@ def prose_byte_mask(data: bytes) -> list[bool]:
             out[s:e] = [True] * (e - s)
             i = e
     if any(t in data for t in _CHAT_TAGS):
-        fences = [m.start() for m in _FENCE_RE.finditer(data)]
+        # fences inside the CoT/prompt are examples in prose: they must not flip the answer's code blocks
+        fences = [m.start() for m in _FENCE_RE.finditer(data) if not out[m.start()]]
         if fences:
             def eol(k):
                 e = data.find(b"\n", k)
                 return n if e < 0 else e + 1
-            first_line = data[fences[0]:eol(fences[0])].strip()
-            # odd and bare: either the window opens mid-block (this fence closes it) or a bare opener was cut
-            # before its close; only Python-shaped lines before it say the window opened inside code
-            inside = (len(fences) % 2 == 1 and first_line == b"```"
-                      and _code_line_count(data[:fences[0]], out[:fences[0]]) >= 2)
+            info = re.match(rb"[ \t]*```([^\n<]*)", data[fences[0]:]).group(1).strip()  # "python", or b"" if bare
+            # a bare first fence with Python-shaped lines before it closes a block the window opened inside of;
+            # anything else (a ```python opener, or a bare opener after prose) opens one
+            inside = not info and _code_line_count(data[:fences[0]], out[:fences[0]]) >= 2
             start = 0
             for f in fences + [n]:
                 if not inside:

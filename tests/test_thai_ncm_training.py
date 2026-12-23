@@ -1300,6 +1300,24 @@ class TestThaiNCMTraining(unittest.TestCase):
         allowed, _ = guard_byte_mask(data)
         self.assertTrue(span_banned(data, allowed, "ข\n"))
 
+        # a fenced example inside the CoT (opener mid-line, closer at a line start) must not flip the answer
+        data = ("<|think|>ตัวอย่าง ```python\nx = 1\n``` แล้ว<|/think|><|answer|>```python\n" + code
+                + "```<|/answer|>").encode()
+        allowed, lines = guard_byte_mask(data)
+        self.assertGreaterEqual(lines, 3)
+        self.assertTrue(span_ok(data, allowed, "ตัวอย่าง"))
+        self.assertTrue(span_banned(data, allowed, "ข\n"))
+
+        # window opens mid-answer: a bare closer after code, then a whole new turn (even fence count)
+        data = ("    y = x\n    if y:\n        return y\n    return ฉ\n```<|/answer|>\n<|user|>โจทย์<|assistant|>"
+                "<|think|>คิด<|/think|><|answer|>```python\n" + code).encode()
+        allowed, lines = guard_byte_mask(data)
+        self.assertGreaterEqual(lines, 6)
+        self.assertTrue(span_banned(data, allowed, "ฉ"))        # code before the closer
+        self.assertTrue(span_banned(data, allowed, "ข\n"))      # code of the new answer
+        for s in ("โจทย์", "คิด"):
+            self.assertTrue(span_ok(data, allowed, s), s)
+
         # end to end on BPE logits: chat tags are single tokens; only the code slot changes
         pieces = ["<|think|>", "คิด", "<|/think|>", "<|answer|>", "```python\n", "def f(x):\n", "    if x:\n",
                   "        return ", "ข", "\n", "    for i in x:\n", "        pass  # ", "ค", "\n", "```", "<|/answer|>",

@@ -110,6 +110,12 @@ class TestThaiDocstringCode(unittest.TestCase):
         self.assertEqual(translate_function(SRC, english)[1], "not_thai")
         quote = lambda ts: [f'ไทยไทยไทย """ {" ".join(re.findall(r"<<VAR_\d+>>", t))}' for t in ts]
         self.assertEqual(translate_function(SRC, quote)[1], "unsafe_text")
+        # one translated sentence among long English fields kept on purpose: the docstring is mostly English
+        numpy_doc = ('def scale(power, mean_rate):\n    """Scale the power spectrum to rms.\n\n'
+                     '    power : np.array of floats with the raw power values per frequency\n'
+                     '    mean_rate : float with the mean count rate of the light curve in counts\n'
+                     '    """\n    return power * mean_rate\n')
+        self.assertEqual(translate_function(numpy_doc, fake_thai)[1], "not_thai")
 
     def test_iter_functions_and_leak_guard(self):
         doc = "import os\n\n" + SRC + "\n\ndef tiny():\n    return 1\n"

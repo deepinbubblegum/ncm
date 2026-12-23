@@ -248,7 +248,6 @@ def translate_function(src: str, translate: Callable[[list[str]], list[str]]) ->
     masked = [protect(s["text"], names) for s in segs]
     outs = translate([m for m, _ in masked])
     new = src
-    thai = letters = 0
     for s, (_, vals), out in sorted(zip(segs, masked, outs), key=lambda z: -z[0]["start"]):
         out = " ".join(out.split())  # one line; indentation comes from the original line start
         txt = restore(out, vals)
@@ -256,18 +255,24 @@ def translate_function(src: str, translate: Callable[[list[str]], list[str]]) ->
             return None, "placeholder", {}
         if not txt or "\\" in txt or (s["kind"] == "doc" and _breaks_literal(txt, s)):
             return None, "unsafe_text", {}
-        thai += len(THAI.findall(txt))
-        letters += len(LETTER.findall(txt))
         new = new[: s["start"]] + txt + new[s["end"]:]
-    if letters == 0 or thai / letters < 0.5:
-        return None, "not_thai", {}
     try:
-        ast.parse(new)
+        tree = ast.parse(new)
     except SyntaxError:
         return None, "parse_after", {}
+    # measured on the whole finished docstring: English kept on purpose (fields, :type, doctests) counts too
+    ratio = thai_share(ast.get_docstring(tree.body[0]) or "")
+    if ratio < 0.5:
+        return None, "not_thai", {}
     if non_literal_bytes(new) != non_literal_bytes(src):
         return None, "code_changed", {}
-    return new, "ok", {"segments": len(segs), "thai_ratio": round(thai / letters, 3)}
+    return new, "ok", {"segments": len(segs), "thai_ratio": round(ratio, 3)}
+
+
+def thai_share(s: str) -> float:
+    """Thai letters / all letters (Thai + Latin); 0.0 when there are none."""
+    letters = LETTER.findall(s)
+    return sum(bool(THAI.match(c)) for c in letters) / len(letters) if letters else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -425,8 +430,7 @@ def _thai_line(s: str) -> str | None:
     """A docstring/comment line as plain Thai prose (Markdown/list/header marks stripped), or None if it is
     not mostly Thai (field definitions, rule lines, code)."""
     s = _one_line(re.sub(r"^\s*(?:#+|[-*+]|\d+[.)])\s+", "", s))
-    letters = LETTER.findall(s)
-    return s if letters and sum(bool(THAI.match(c)) for c in letters) >= 0.5 * len(letters) else None
+    return s if thai_share(s) >= 0.5 else None
 
 
 def sft_row(text: str) -> dict | None:
