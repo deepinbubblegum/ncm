@@ -37,7 +37,7 @@ def find_input_roots(base="/kaggle/input", name="ncm_thai_en_code", max_depth=4)
 
 
 def link_inputs(src_roots, dst, link=os.symlink):
-    """Mirror every file of src_roots into dst as links, so read-only inputs look like the Drive folder.
+    """Mirror every file of src_roots into dst (link=shutil.copy2 for real copies), so read-only inputs look like the Drive folder.
 
     The newest copy wins when several roots hold the same path; files already in dst are kept;
     broken links (left in an earlier notebook output) are skipped. Returns how many links were made.
