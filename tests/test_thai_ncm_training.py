@@ -1222,5 +1222,27 @@ class TestThaiNCMTraining(unittest.TestCase):
         self.assertTrue(all(lit[: data.index(b'\"\"\"') + 3]))
         self.assertFalse(any(lit[data.index(b"if x"):]))
 
+    def test_script_guard_keeps_thai_cot(self):
+        from utils.code_guards import guard_byte_mask
+        code = "def f(x):\n    if x:\n        return ข\n    for i in x:\n        pass\n"
+        # 1-stage SFT window: Thai CoT (with a stray quote) then the fenced answer
+        data = ("<|think|>คิดว่า \"ต้อง วน x ก่อน<|/think|><|answer|>คำตอบ:\n```python\n" + code
+                + "```\nอธิบาย<|/answer|>").encode()
+        allowed, lines = guard_byte_mask(data)
+        self.assertGreaterEqual(lines, 3)
+        ok = lambda s: all(allowed[data.index(s.encode()):data.index(s.encode()) + len(s.encode())])
+        for prose in ("คิดว่า", "ต้อง", "คำตอบ", "อธิบาย"):
+            self.assertTrue(ok(prose), prose)
+        self.assertFalse(any(allowed[data.index("ข".encode()):][:3]))  # Thai after `return` is still code
+        # windows cut inside the CoT or inside the code block
+        cut = ("ยังคิดอยู่<|/think|><|answer|>" + code + "```\n<|/answer|>").encode()
+        allowed, lines = guard_byte_mask(cut)
+        self.assertTrue(all(allowed[:cut.index(b"<|/think|>")]))
+        self.assertFalse(any(allowed[cut.index("ข".encode()):][:3]))
+        # plain .py file: a ``` line inside a docstring is not a fence
+        py = ('def g():\n    """\n    ```\n    """\n' + code).encode()
+        allowed, _ = guard_byte_mask(py)
+        self.assertFalse(any(allowed[py.index("ข".encode()):][:3]))
+
 if __name__ == "__main__":
     unittest.main()

@@ -485,7 +485,8 @@ def rerank_code_candidates(
 # Script guard (v4.1): no Thai tokens in the code part of a Python window.
 # The generator predicts VQ codes; Thai text only appears when the VQ-VAE decoder turns the latent into BPE
 # logits, so the guard works on those logits before token picking. Thai stays allowed inside strings and
-# comments (docstrings), and in any window that does not look like Python.
+# comments (docstrings), in the Thai CoT / prompt / Markdown prose of SFT windows, and in any window that does
+# not look like Python.
 # ---------------------------------------------------------------------------
 
 _CODE_LINE_RE = re.compile(
@@ -566,20 +567,80 @@ def python_literal_byte_mask(data: bytes) -> list[bool]:
     return best
 
 
-def looks_like_python(text: str, literal: Sequence[bool] | None = None) -> bool:
-    """True if the window has at least MIN_CODE_LINES Python-shaped lines outside strings/comments."""
-    data = text.encode("utf-8")
-    lit = python_literal_byte_mask(data) if literal is None else literal
-    return _code_line_count(data, lit) >= MIN_CODE_LINES
+_PROSE_SPANS = ((b"<|think|>", b"<|/think|>"), (b"<|user|>", b"<|assistant|>"))
+_CHAT_TAGS = (b"<|think|>", b"<|/think|>", b"<|answer|>", b"<|/answer|>", b"<|user|>", b"<|assistant|>")
+_FENCE_RE = re.compile(rb"^[ \t]*```", re.M)
+
+
+def prose_byte_mask(data: bytes) -> list[bool]:
+    """Per byte: True in prose of an SFT window, where Thai is always allowed: the Thai CoT
+    (`<|think|>…<|/think|>`), the prompt (`<|user|>…<|assistant|>`) and, in a window with chat tags,
+    Markdown outside ``` fences. A window that starts inside one of them (close tag first) counts from byte 0.
+
+    shortcut: fences are honoured only next to chat tags, because a plain .py file can hold ``` lines in a
+    docstring; an SFT answer cut off from all its tags is guarded like plain code."""
+    n = len(data)
+    out = [False] * n
+    for a, b in _PROSE_SPANS:
+        first_a, first_b = data.find(a), data.find(b)
+        if first_b >= 0 and (first_a < 0 or first_b < first_a):
+            out[:first_b + len(b)] = [True] * (first_b + len(b))
+        i = 0
+        while (s := data.find(a, i)) >= 0:
+            e = data.find(b, s + len(a))
+            e = n if e < 0 else e + len(b)
+            out[s:e] = [True] * (e - s)
+            i = e
+    if any(t in data for t in _CHAT_TAGS):
+        fences = [m.start() for m in _FENCE_RE.finditer(data)]
+        if fences:
+            def eol(k):
+                e = data.find(b"\n", k)
+                return n if e < 0 else e + 1
+            first_line = data[fences[0]:eol(fences[0])].strip()
+            inside = len(fences) % 2 == 1 and first_line == b"```"  # odd and bare: the window opens mid-block
+            start = 0
+            for f in fences + [n]:
+                if not inside:
+                    out[start:f] = [True] * (f - start)
+                end = eol(f)
+                out[f:end] = [True] * (end - f)  # the fence line itself
+                inside, start = not inside, end
+    return out
+
+
+def guard_byte_mask(data: bytes) -> tuple[list[bool], int]:
+    """(per byte True = Thai allowed, Python-shaped lines in code). Allowed = prose, or a string/comment
+    of a code span; literals are scanned per code span so quotes in Thai prose cannot shift them."""
+    allowed = prose_byte_mask(data)
+    lines, i, n = 0, 0, len(data)
+    while i < n:
+        if allowed[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not allowed[j]:
+            j += 1
+        seg = data[i:j]
+        lit = python_literal_byte_mask(seg)
+        allowed[i:j] = lit
+        lines += _code_line_count(seg, lit)
+        i = j
+    return allowed, lines
+
+
+def looks_like_python(text: str) -> bool:
+    """True if the window has at least MIN_CODE_LINES Python-shaped lines outside prose/strings/comments."""
+    return guard_byte_mask(text.encode("utf-8"))[1] >= MIN_CODE_LINES
 
 
 def script_guard_allowed(draft_ids: Sequence[int], pre_tokenizer) -> list[bool] | None:
-    """None = not a Python window (no guard). Else per position: True = Thai allowed (string/comment)."""
+    """None = not a Python window (no guard). Else per position: True = Thai allowed (prose/string/comment)."""
     vocab = getattr(pre_tokenizer, "vocab", None) or {}
     pieces = [bytes(vocab.get(int(t), b"")) for t in draft_ids]
     data = b"".join(pieces)
-    lit = python_literal_byte_mask(data)
-    if _code_line_count(data, lit) < MIN_CODE_LINES:
+    lit, lines = guard_byte_mask(data)
+    if lines < MIN_CODE_LINES:
         return None
     allowed, pos = [], 0
     for p in pieces:
