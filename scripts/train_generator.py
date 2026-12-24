@@ -719,7 +719,9 @@ def main():
             s_per_step = (now - t_log) / log_every
             t_log = now
             avg = running / log_every
-            print(f"step {step+1}/{total_steps} lr={lr:.6g} loss={avg:.4f} ({s_per_step:.2f}s/step)")
+            # peak VRAM tells whether a bigger micro-batch fits
+            mem = f" peak_mem={torch.cuda.max_memory_allocated(device) / 2**30:.1f}/{torch.cuda.get_device_properties(device).total_memory / 2**30:.1f}GiB" if device.type == "cuda" else ""
+            print(f"step {step+1}/{total_steps} lr={lr:.6g} loss={avg:.4f} ({s_per_step:.2f}s/step){mem}")
             history.append({"step": step + 1, "lr": lr, "train_loss": avg, "sec_per_step": round(s_per_step, 4)})
             running = 0.0
 
