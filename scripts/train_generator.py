@@ -16,12 +16,15 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
+import contextlib
 import json
 import time
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel
 from omegaconf import OmegaConf
 
 from models.next_concept import NextConceptTransformer
@@ -525,15 +528,29 @@ def main():
     if args.resume and args.init_from:
         raise ValueError("Use either --resume or --init-from, not both")
 
+    # DDP when launched by torchrun (WORLD_SIZE > 1): every process trains on its own GPU, rank 0 alone logs/evals/saves.
+    rank, world = int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1))
+    if world > 1:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        on_cuda = torch.cuda.is_available() and str(args.device or "cuda").startswith("cuda")
+        if on_cuda:
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+        dist.init_process_group("nccl" if on_cuda else "gloo")
+        if rank != 0:
+            sys.stdout = open(os.devnull, "w")
+
     root = Path(__file__).resolve().parents[1]
     cfg = load_yaml(args.config)
     info = validate_generator_config(cfg)
     data_mode = info["data_mode"]
     out_dir = resolve_path(root, cfg.train.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    OmegaConf.save(cfg, out_dir / "config.yaml")
+    if rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        OmegaConf.save(cfg, out_dir / "config.yaml")
 
-    set_seed(int(cfg.train.get("seed", 1337)))
+    seed = int(cfg.train.get("seed", 1337))
+    set_seed(seed)
     device = get_device(args.device)
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -559,6 +576,9 @@ def main():
             print(f"preloaded train_data ({len(train_data):,} tok) on {train_data.device}, val_data on {val_data.device}")
 
     model, vqvae = build_model(cfg, device, root)
+    if model.l0_ar and model.use_post_upsample_conv:
+        # forward never applies conv 0 to AR level 0; freezing it changes nothing but lets DDP see every param get a grad
+        model.post_upsample_convs[0].requires_grad_(False)
     preview_tok = None
     if data_mode == "conditional" and args.preview_tokenizer_dir:
         try:
@@ -580,7 +600,7 @@ def main():
 
     ema_decay = float(cfg.train.get("ema_decay", 0.0) or 0.0)
     ema_warmup = bool(cfg.train.get("ema_warmup", True))
-    ema = EMA(model, decay=ema_decay, warmup=ema_warmup) if ema_decay > 0.0 else None
+    ema = EMA(model, decay=ema_decay, warmup=ema_warmup) if ema_decay > 0.0 and rank == 0 else None
 
     start_step = 0
     history = []
@@ -629,6 +649,16 @@ def main():
             print(f"warning: torch.compile disabled ({e})")
 
     grad_accum = int(cfg.train.grad_accum)
+    train_forward, ddp = forward_model, None
+    if world > 1:
+        if grad_accum % world:
+            raise ValueError(f"train.grad_accum ({grad_accum}) must be divisible by the number of processes ({world})")
+        grad_accum //= world  # same effective batch as one process with the full grad_accum
+        # Unused params would need find_unused_parameters=True; DDP raises on the 2nd step if any exist.
+        ddp = DistributedDataParallel(model, device_ids=[device.index] if device.type == "cuda" else None, broadcast_buffers=False)
+        train_forward = torch.compile(ddp) if forward_model is not model else ddp
+        print(f"DDP: {world} processes, grad_accum {cfg.train.grad_accum} -> {grad_accum} per process")
+        set_seed(seed + rank)  # different batches per process
     total_steps = int(cfg.train.max_steps)
     log_every = int(cfg.train.log_every)
     eval_every = int(cfg.train.eval_every)
@@ -643,29 +673,32 @@ def main():
         for pg in optimizer.param_groups:
             pg["lr"] = lr
 
-        for _ in range(grad_accum):
+        for micro in range(grad_accum):
             if data_mode == "conditional":
                 prefix, target, pad_mask = sample_conditional_batch(train_data, int(cfg.train.batch_size), device, pad_id=pad_id)
             else:
                 prefix, pad_mask = None, None
                 target = sample_batch(train_data, int(cfg.train.batch_size), int(cfg.vqvae.context_length), device)
-            with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
-                loss = compute_loss(
-                    model,
-                    target,
-                    cfg,
-                    prefix_tokens=prefix,
-                    prefix_pad_mask=pad_mask,
-                    eos_token_id=eos_id,
-                    pad_token_id=pad_id if data_mode == "conditional" else None,
-                    layout=layout,
-                    training=True,
-                    forward_model=forward_model,
-                ) / grad_accum
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
+            # DDP all-reduces gradients only on the last micro-batch.
+            no_sync = ddp.no_sync() if ddp is not None and micro < grad_accum - 1 else contextlib.nullcontext()
+            with no_sync:
+                with get_autocast(device, bool(cfg.train.amp), str(cfg.train.amp_dtype)):
+                    loss = compute_loss(
+                        model,
+                        target,
+                        cfg,
+                        prefix_tokens=prefix,
+                        prefix_pad_mask=pad_mask,
+                        eos_token_id=eos_id,
+                        pad_token_id=pad_id if data_mode == "conditional" else None,
+                        layout=layout,
+                        training=True,
+                        forward_model=train_forward,
+                    ) / grad_accum
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
             running += float(loss.item())
 
         if float(cfg.train.grad_clip) > 0:
@@ -690,7 +723,7 @@ def main():
             history.append({"step": step + 1, "lr": lr, "train_loss": avg, "sec_per_step": round(s_per_step, 4)})
             running = 0.0
 
-        if (step + 1) % eval_every == 0 or step + 1 == total_steps:
+        if rank == 0 and ((step + 1) % eval_every == 0 or step + 1 == total_steps):
             backup = ema.apply_to(model) if ema is not None else None
             metrics = estimate_loss(
                 model,
@@ -729,9 +762,13 @@ def main():
                 ema.restore(model, backup)
 
         out_of_time = deadline is not None and step + 1 < total_steps and time.monotonic() >= deadline
-        if (step + 1) % save_every == 0 or step + 1 == total_steps or out_of_time:
+        if world > 1:  # rank 0's clock decides, so every process stops on the same step
+            flag = torch.tensor([float(out_of_time)], device=device)
+            dist.broadcast(flag, 0)
+            out_of_time = bool(flag.item())
+        ckpt_path = out_dir / f"generator_step_{step+1}.pt"
+        if rank == 0 and ((step + 1) % save_every == 0 or step + 1 == total_steps or out_of_time):
             t_save = time.perf_counter()
-            ckpt_path = out_dir / f"generator_step_{step+1}.pt"
             extra = {
                 "config": OmegaConf.to_container(cfg, resolve=True),
                 "history": history,
@@ -749,6 +786,8 @@ def main():
             print(f"stopped at step {step+1}/{total_steps} (--stop-after-hours {args.stop_after_hours}); resume with --resume {ckpt_path}")
             return
 
+    if rank != 0:
+        return
     # Bundle inference stats (level0_unigram / token_unigram) into final checkpoint without redundant Drive writes.
     inf_stats = build_inference_stats(vqvae, train_data, data_mode, cfg, device, pad_id=pad_id)
     final_extra = {
@@ -776,4 +815,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
